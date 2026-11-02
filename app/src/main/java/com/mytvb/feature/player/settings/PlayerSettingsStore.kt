@@ -1,11 +1,13 @@
 package com.mytvb.feature.player.settings
 
 import android.content.Context
+import com.mytvb.core.common.media.VideoCodecSupport
 import com.mytvb.core.common.settings.AppSettingsDataStore
+import com.mytvb.feature.player.speed.PlaybackSpeedPolicy
+import com.mytvb.feature.player.btr.BtrSettingsStore
 import com.mytvb.model.video.quality.AudioQuality
 import com.mytvb.model.video.quality.VideoCodecEnum
 import org.koin.mp.KoinPlatform
-import com.mytvb.feature.player.btr.BtrSettingsStore
 
 enum class AfterPlayMode {
     NOTHING,
@@ -33,6 +35,12 @@ data class PlayerSettings(
     val subtitlePreferredLan: String = "",
     val subtitleTextSizePx: Int = 45,
     val showBottomProgressBar: Boolean = false,
+    // 播放页左下角「N人正在看」浮层：关闭后不拉取在线人数也不显示。默认开。
+    val showOnlineWatching: Boolean = true,
+    // 章节/看点条（view_points）：进度条分段高亮、章节名、跨章跳转与章节面板的总开关。默认关。
+    val showChapterBar: Boolean = false,
+    // 直播 SC（醒目留言）左侧卡片队列：关闭后 WS 仍接收但不显示。默认开。
+    val showLiveSuperChat: Boolean = true,
     val simpleKeyPress: Boolean = false,
     val showRewindFastForward: Boolean = false,
     val showNextPrevious: Boolean = false,
@@ -45,13 +53,17 @@ data class PlayerSettings(
     val musicZoneNormalSpeed: Boolean = false,
     val fastSeekSeconds: Int = 10,
     val resumePlayback: Boolean = true,
-    val sponsorBlockEnabled: Boolean = false,
+    val sponsorBlockEnabled: Boolean = true,
     val sponsorBlockAutoSkip: Boolean = true,
+    // 番剧/影视官方片头片尾自动跳过（pgc playurl clip_info_list）。官方运营打点，默认开。
+    val skipOfficialOpEd: Boolean = true,
     // 音量均衡：PCM 级自适应响度归一（VolumeBalanceAudioProcessor），关/低/中/高四档。
-    // 取代旧的系统音效方案（DynamicsProcessing/LoudnessEnhancer——部分 TV 设备驱动有 bug 会失真）。
-    val audioBalance: AudioBalanceLevel = AudioBalanceLevel.OFF,
-    // 无缝切清晰度：满足条件时用多清晰度 DASH MPD 源替代单档源，切档不重建播放器。默认关闭。
-    val seamlessQualitySwitch: Boolean = false,
+    // 取代旧的系统音效方案（DynamicsProcessing/LoudnessEnhancer——部分 TV 设备驱动有 bug 会失真）。默认中档。
+    val audioBalance: AudioBalanceLevel = AudioBalanceLevel.MEDIUM,
+    // 无缝切清晰度：满足条件时用多清晰度 DASH MPD 源替代单档源，切档不重建播放器。默认开启。
+    val seamlessQualitySwitch: Boolean = true,
+    // 时间常驻显示：开启后播放画面右上角常驻显示时间（控制栏呼出时避让，控制栏本身带时钟）。默认关。
+    val showAlwaysOnClock: Boolean = false,
     val btrEnabled: Boolean = true
 )
 
@@ -72,6 +84,14 @@ object PlayerSettingsStore {
     private const val KEY_DEFAULT_AUDIO_TRACK = "default_audio_track"
     private const val KEY_DEFAULT_PLAY_SPEED = "default_play_speed"
     private const val KEY_VIDEO_CODEC = "video_codec"
+    // 与 SettingsFragment.KEY_SOFTWARE_VIDEO_DECODER 同键；存储值"开/关"（parseToggle 口径）。
+    const val KEY_SOFTWARE_VIDEO_DECODER = "software_video_decoder"
+    // 与 SettingsFragment.KEY_SHOW_ONLINE_WATCHING 同键；存储值"开/关"（parseToggle 口径），默认开。
+    const val KEY_SHOW_ONLINE_WATCHING = "show_online_watching"
+    // 与 SettingsFragment.KEY_SHOW_LIVE_SUPER_CHAT 同键；存储值"开/关"（parseToggle 口径），默认开。
+    const val KEY_SHOW_LIVE_SUPER_CHAT = "show_live_super_chat"
+    // 与 SettingsFragment.KEY_SHOW_CHAPTER_BAR 同键；存储值"开/关"（parseToggle 口径），默认关。
+    const val KEY_SHOW_CHAPTER_BAR = "show_chapter_bar"
     private const val KEY_AFTER_PLAY = "after_play"
     private const val KEY_PLAY_FINISH_EXIT_PLAYER = "play_finish_exit_player"
     private const val KEY_SUBTITLE_DEFAULT_MODE = "subtitle_default_mode"
@@ -89,11 +109,14 @@ object PlayerSettingsStore {
     private const val KEY_RESUME_PLAYBACK = "resume_playback"
     private const val KEY_SPONSOR_BLOCK_ENABLED = "sponsor_block_enabled"
     private const val KEY_SPONSOR_BLOCK_AUTO_SKIP = "sponsor_block_auto_skip"
+    // 与 SettingsFragment.KEY_SKIP_OFFICIAL_OP_ED 同键；存储值"开/关"（parseToggle 口径），默认开。
+    const val KEY_SKIP_OFFICIAL_OP_ED = "skip_official_op_ed"
     // 旧布尔开关的 key：仅用于迁移回退读取（"开"→中档），不再写入。
     private const val KEY_AUDIO_NORMALIZE_LEGACY = "audio_normalize"
     private const val KEY_AUDIO_BALANCE = "audio_balance"
     private const val KEY_SEAMLESS_QUALITY_SWITCH = "seamless_quality_switch"
-    private const val KEY_BTR_ENABLED = "btr_enabled"
+    const val KEY_SHOW_ALWAYS_ON_CLOCK = "show_always_on_clock"
+    private const val KEY_BTR_ENABLED = BtrSettingsStore.KEY_ENABLED
 
     fun load(context: Context): PlayerSettings {
         fun readSetting(key: String): String? = appSettings.getCachedString(key)
@@ -140,11 +163,19 @@ object PlayerSettingsStore {
             append("|")
             append(readSetting(KEY_SPONSOR_BLOCK_AUTO_SKIP).orEmpty())
             append("|")
+            append(readSetting(KEY_SKIP_OFFICIAL_OP_ED).orEmpty())
+            append("|")
             append(readSetting(KEY_AUDIO_NORMALIZE_LEGACY).orEmpty())
             append("|")
             append(readSetting(KEY_AUDIO_BALANCE).orEmpty())
             append("|")
             append(readSetting(KEY_SEAMLESS_QUALITY_SWITCH).orEmpty())
+            append("|")
+            append(readSetting(KEY_SHOW_LIVE_SUPER_CHAT).orEmpty())
+            append("|")
+            append(readSetting(KEY_SHOW_CHAPTER_BAR).orEmpty())
+            append("|")
+            append(readSetting(KEY_SHOW_ALWAYS_ON_CLOCK).orEmpty())
             append("|")
             append(readSetting(KEY_BTR_ENABLED).orEmpty())
         }
@@ -158,12 +189,15 @@ object PlayerSettingsStore {
             defaultAudioQualityId = parseAudioQualityId(
                 readSetting(KEY_DEFAULT_AUDIO_TRACK)
             ),
-            defaultPlaybackSpeed = readSetting(KEY_DEFAULT_PLAY_SPEED)
-                ?.toFloatOrNull()
-                ?.takeIf { it > 0f }
-                ?: 1.0f,
+            defaultPlaybackSpeed = PlaybackSpeedPolicy.nearestPlaybackSpeed(
+                readSetting(KEY_DEFAULT_PLAY_SPEED)
+                    ?.toFloatOrNull()
+                    ?.takeIf { it > 0f }
+                    ?: 1.0f
+            ),
             defaultVideoCodec = parseVideoCodec(
-                readSetting(KEY_VIDEO_CODEC)
+                readSetting(KEY_VIDEO_CODEC),
+                context
             ),
             afterPlayMode = when (readSetting(KEY_AFTER_PLAY)) {
                 "什么都不做" -> AfterPlayMode.NOTHING
@@ -189,6 +223,18 @@ object PlayerSettingsStore {
                 ?: 45,
             showBottomProgressBar = parseToggle(
                 readSetting(KEY_SHOW_BOTTOM_PROGRESS_BAR),
+                defaultValue = false
+            ),
+            showOnlineWatching = parseToggle(
+                readSetting(KEY_SHOW_ONLINE_WATCHING),
+                defaultValue = true
+            ),
+            showLiveSuperChat = parseToggle(
+                readSetting(KEY_SHOW_LIVE_SUPER_CHAT),
+                defaultValue = true
+            ),
+            showChapterBar = parseToggle(
+                readSetting(KEY_SHOW_CHAPTER_BAR),
                 defaultValue = false
             ),
             simpleKeyPress = parseToggle(
@@ -231,10 +277,14 @@ object PlayerSettingsStore {
             ),
             sponsorBlockEnabled = parseToggle(
                 readSetting(KEY_SPONSOR_BLOCK_ENABLED),
-                defaultValue = false
+                defaultValue = true
             ),
             sponsorBlockAutoSkip = parseToggle(
                 readSetting(KEY_SPONSOR_BLOCK_AUTO_SKIP),
+                defaultValue = true
+            ),
+            skipOfficialOpEd = parseToggle(
+                readSetting(KEY_SKIP_OFFICIAL_OP_ED),
                 defaultValue = true
             ),
             audioBalance = parseAudioBalance(
@@ -243,6 +293,10 @@ object PlayerSettingsStore {
             ),
             seamlessQualitySwitch = parseToggle(
                 readSetting(KEY_SEAMLESS_QUALITY_SWITCH),
+                defaultValue = true
+            ),
+            showAlwaysOnClock = parseToggle(
+                readSetting(KEY_SHOW_ALWAYS_ON_CLOCK),
                 defaultValue = false
             ),
             btrEnabled = parseToggle(readSetting(KEY_BTR_ENABLED), defaultValue = true)
@@ -258,12 +312,6 @@ object PlayerSettingsStore {
         lastSettingsSnapshot = null
     }
 
-    fun saveBtrEnabled(enabled: Boolean) {
-        BtrSettingsStore.saveEnabled(enabled)
-        cachedSettings = cachedSettings?.copy(btrEnabled = enabled)
-        lastSettingsSnapshot = null
-    }
-
     /** 记录用户手动选过的字幕语言，作为后续自动选择的最高优先级。 */
     fun saveSubtitlePreferredLan(lan: String) {
         val normalized = lan.trim()
@@ -271,6 +319,14 @@ object PlayerSettingsStore {
         if (cachedSettings?.subtitlePreferredLan == normalized) return
         appSettings.putStringAsync(KEY_SUBTITLE_PREFERRED_LAN, normalized)
         cachedSettings = cachedSettings?.copy(subtitlePreferredLan = normalized)
+        lastSettingsSnapshot = null
+    }
+
+    /** 播放页 SC 开关按钮切换即时落盘（存储值「开/关」，与设置页 toggle 同口径）。 */
+    fun saveShowLiveSuperChat(enabled: Boolean) {
+        if (cachedSettings?.showLiveSuperChat == enabled) return
+        appSettings.putStringAsync(KEY_SHOW_LIVE_SUPER_CHAT, if (enabled) "开" else "关")
+        cachedSettings = cachedSettings?.copy(showLiveSuperChat = enabled)
         lastSettingsSnapshot = null
     }
 
@@ -317,14 +373,27 @@ object PlayerSettingsStore {
         }
     }
 
-    private fun parseVideoCodec(value: String?): VideoCodecEnum? {
+    private fun parseVideoCodec(value: String?, context: Context): VideoCodecEnum? {
         return when (value?.trim()?.uppercase()) {
-            null, "" -> VideoCodecEnum.HEVC
+            null, "" -> VideoCodecSupport.defaultPreferredCodec(context)
             "AVC", "H.264", "H264" -> VideoCodecEnum.AVC
             "HEVC", "H.265", "H265" -> VideoCodecEnum.HEVC
             "AV1" -> VideoCodecEnum.AV1
-            else -> VideoCodecEnum.HEVC
+            else -> VideoCodecSupport.defaultPreferredCodec(context)
         }
+    }
+
+    // ===== 解码方式（硬解优先 / 软解） =====
+
+    /**
+     * 软解开关（实时读内存缓存，播放器 selector/能力预检每次询问都会调用）。
+     * 未设置过视为"关"= 硬解优先。
+     */
+    fun isSoftwareDecoderEnabled(): Boolean =
+        appSettings.getCachedString(KEY_SOFTWARE_VIDEO_DECODER) == "开"
+
+    fun saveSoftwareDecoderEnabled(enabled: Boolean) {
+        appSettings.putStringAsync(KEY_SOFTWARE_VIDEO_DECODER, if (enabled) "开" else "关")
     }
 
     private fun parseToggle(value: String?, defaultValue: Boolean): Boolean {
@@ -337,13 +406,13 @@ object PlayerSettingsStore {
 
     /**
      * 音量均衡档位解析：新 key（关/低/中/高）优先；未设置过时回退旧布尔开关，
-     * 旧"开"映射到中档，其余（含从未设置）为关。
+     * 旧"关"尊重用户选择仍为关，其余（含从未设置）落到默认中档。
      */
     private fun parseAudioBalance(value: String?, legacyValue: String?): AudioBalanceLevel {
         if (!value.isNullOrBlank()) {
             return AudioBalanceLevel.fromSettingValue(value)
         }
-        return if (legacyValue?.trim() == "开") AudioBalanceLevel.MEDIUM else AudioBalanceLevel.OFF
+        return if (legacyValue?.trim() == "关") AudioBalanceLevel.OFF else AudioBalanceLevel.MEDIUM
     }
 
     // 换用新 key（subtitle_default_mode）后旧值（show_subtitle_default 的 关/开/自动）不再读取：

@@ -7,7 +7,6 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.RecyclerView
@@ -16,17 +15,17 @@ import androidx.viewpager2.widget.ViewPager2
 import com.google.android.material.tabs.TabLayout
 import com.mytvb.R
 
-private const val TAB_SWITCH_BASE_DURATION_MS = 60
-private const val TAB_SWITCH_STEP_DURATION_MS = 20
-private const val TAB_SWITCH_MAX_DURATION_MS = 60
 private const val TAB_DIRECT_SWITCH_OUT_DURATION_MS = 120L
 private const val TAB_DIRECT_SWITCH_IN_DURATION_MS = 150L
+private const val TAB_DIRECT_SWITCH_TOTAL_DURATION_MS =
+    TAB_DIRECT_SWITCH_OUT_DURATION_MS + TAB_DIRECT_SWITCH_IN_DURATION_MS
 
 fun TabLayout.enableTouchNavigation(
     viewPager: ViewPager2,
     tabFocusable: Boolean = true,
     smoothScrollOnSelection: Boolean = true,
     onNavigateDown: (() -> Boolean)? = null,
+    onNavigateUp: (() -> Boolean)? = null,
     onNavigateLeft: (() -> Boolean)? = null,
     onNavigateRight: (() -> Boolean)? = null,
     onTabReselected: ((index: Int) -> Unit)? = null
@@ -58,6 +57,17 @@ fun TabLayout.enableTouchNavigation(
                                 keepSelectedTabFocused(tabStrip, index, viewPager)
                                 true
                             }
+                            KeyEvent.KEYCODE_DPAD_UP -> {
+                                // 无回调时返回 false 走框架默认（历史行为）；
+                                // 复杂布局下默认导航会越层乱飞，调用方应显式传入落点
+                                val result = if (onNavigateUp != null) {
+                                    onNavigateUp.invoke()
+                                } else {
+                                    false
+                                }
+                                AppLog.d("TabNav", "DPAD_UP tab[$index] result=$result")
+                                result
+                            }
                             KeyEvent.KEYCODE_DPAD_DOWN -> {
                                 val result = if (onNavigateDown != null) {
                                     onNavigateDown.invoke()
@@ -69,14 +79,18 @@ fun TabLayout.enableTouchNavigation(
                             }
                             KeyEvent.KEYCODE_DPAD_LEFT -> {
                                 if (index == 0) {
-                                    consumeEdgeNavigation { onNavigateLeft?.invoke() }
+                                    val r = onNavigateLeft?.invoke() ?: false
+                                    AppLog.d("TabNav", "DPAD_LEFT tab[0] edge->leftArea=$r hasCb=${onNavigateLeft != null}")
+                                    true
                                 } else {
                                     false
                                 }
                             }
                             KeyEvent.KEYCODE_DPAD_RIGHT -> {
                                 if (index == tabStrip.childCount - 1) {
-                                    consumeEdgeNavigation { onNavigateRight?.invoke() }
+                                    val r = onNavigateRight?.invoke() ?: false
+                                    AppLog.d("TabNav", "DPAD_RIGHT tab[last] edge->right=$r hasCb=${onNavigateRight != null}")
+                                    true
                                 } else {
                                     false
                                 }
@@ -174,6 +188,55 @@ fun TabLayout.enableTouchNavigation(
         }
         reapplyTextColorOnSelectionChange()
     }
+}
+
+/**
+ * 无 ViewPager 场景（如弹窗内单列表按 tab 切数据源）的轻量 tab 导航：
+ * 每个 tab 独立背景实例防串台、焦点/触摸文字提亮、DPAD 上下边界交给业务接管；
+ * 选中切换走 TabLayout 默认点击/OK 键行为，业务在 OnTabSelectedListener 里换数据。
+ */
+fun TabLayout.enableDirectTabNavigation(
+    onNavigateDown: (() -> Boolean)? = null,
+    onNavigateUp: (() -> Boolean)? = null,
+    onEdgeLeft: (() -> Boolean)? = null,
+    onEdgeRight: (() -> Boolean)? = null
+) {
+    // 立即同步装一遍再 post 补装（幂等）：只 post 的话 addTab 到下一帧之间存在窗口期，
+    // 此间按方向键会被 FocusFinder 几何搜索把焦点送到不可预期的位置
+    fun installToTabStrip() {
+        val tabStrip = getChildAt(0) as? ViewGroup ?: return
+        if (tabStrip.childCount == 0) return
+        for (index in 0 until tabStrip.childCount) {
+            val tabView = tabStrip.getChildAt(index)
+            tabView.isClickable = true
+            tabView.isFocusable = true
+            // 勿设 focusableInTouchMode：触摸模式下首次 tap 会只聚焦不点击（点两次才能切换 tab）；
+            // 遥控方向键按下时系统自动退出 touch mode，isFocusable 已足够支撑焦点导航
+            suppressLongPressTooltip(tabView)
+            applyTabBackground(tabView)
+            bindTabTouchTextColor(tabView)
+            bindTabFocusTextColor(tabView)
+            // tab 宽度随文字自适应的前提：文字永远单行（material 默认 maxLines=2，长合集名会换行被固定高度裁切）
+            findFirstTextView(tabView)?.setSingleLine(true)
+            tabView.setOnKeyListener { _, keyCode, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_DOWN -> onNavigateDown?.invoke() ?: false
+                    KeyEvent.KEYCODE_DPAD_UP -> onNavigateUp?.invoke() ?: false
+                    // 首/末 tab 的越界左右键：回调接管去向；未提供回调则一律消费——
+                    // 放行会被 FocusFinder 几何搜索把焦点送到关注按钮等不可预期的位置
+                    KeyEvent.KEYCODE_DPAD_LEFT ->
+                        if (index == 0) onEdgeLeft?.invoke() ?: true else false
+                    KeyEvent.KEYCODE_DPAD_RIGHT ->
+                        if (index == tabStrip.childCount - 1) onEdgeRight?.invoke() ?: true else false
+                    else -> false
+                }
+            }
+        }
+        reapplyTextColorOnSelectionChange()
+    }
+    installToTabStrip()
+    post { installToTabStrip() }
 }
 
 fun TabLayout.focusSelectedTab(): Boolean {
@@ -325,7 +388,7 @@ private fun TabLayout.keepSelectedTabFocused(
     }
     postDelayed({
         requestSelectedTabFocusIfNeeded(tabStrip, index, viewPager)
-    }, TAB_SWITCH_MAX_DURATION_MS + 32L)
+    }, TAB_DIRECT_SWITCH_TOTAL_DURATION_MS + 32L)
 }
 
 private fun TabLayout.requestSelectedTabFocusIfNeeded(
@@ -411,13 +474,9 @@ private fun ViewPager2.setCurrentItemFromTab(
     item: Int,
     smoothScroll: Boolean
 ) {
-    val recyclerView = getChildAt(0) as? RecyclerView
     val adapter = adapter
-    if (!smoothScroll || recyclerView == null || adapter == null) {
+    if (adapter == null || adapter.itemCount <= 0) {
         setCurrentItem(item, smoothScroll)
-        return
-    }
-    if (adapter.itemCount <= 0) {
         return
     }
 
@@ -426,41 +485,13 @@ private fun ViewPager2.setCurrentItemFromTab(
     if (pageDelta == 0) {
         return
     }
-    if (kotlin.math.abs(pageDelta) > 1) {
-        animateDirectTabSwitch(targetItem, pageDelta)
-        return
-    }
 
-    val pageSize = when (orientation) {
-        ViewPager2.ORIENTATION_VERTICAL -> height - paddingTop - paddingBottom
-        else -> width - paddingLeft - paddingRight
-    }
-    if (pageSize <= 0 || scrollState != ViewPager2.SCROLL_STATE_IDLE) {
-        setCurrentItem(targetItem, true)
-        return
-    }
-
-    val distance = pageSize * pageDelta * horizontalDirectionMultiplier()
-    recyclerView.stopScroll()
-    recyclerView.smoothScrollBy(
-        if (orientation == ViewPager2.ORIENTATION_HORIZONTAL) distance else 0,
-        if (orientation == ViewPager2.ORIENTATION_VERTICAL) distance else 0,
-        DecelerateInterpolator(1.8f),
-        calculateTabSwitchDuration(kotlin.math.abs(pageDelta))
-    )
-}
-
-private fun ViewPager2.horizontalDirectionMultiplier(): Int {
-    if (orientation != ViewPager2.ORIENTATION_HORIZONTAL) {
-        return 1
-    }
-    return if (layoutDirection == View.LAYOUT_DIRECTION_RTL) -1 else 1
-}
-
-private fun calculateTabSwitchDuration(pageDistance: Int): Int {
-    val duration = TAB_SWITCH_BASE_DURATION_MS +
-        (pageDistance - 1).coerceAtLeast(0) * TAB_SWITCH_STEP_DURATION_MS
-    return duration.coerceAtMost(TAB_SWITCH_MAX_DURATION_MS)
+    // 一律瞬切 + 平移滑入，不走 setCurrentItem(item, true)：
+    // 其内部 LinearSmoothScroller 时长不可控（实测一页 ~800ms），且滚动启动瞬间
+    // ScrollEventAdapter 会提前 dispatch onPageSelected → TabLayoutMediator 回写
+    // setCurrentItem(true)，把任何自定义 recyclerView.smoothScrollBy(duration) 覆盖掉
+    // （实测 60/240ms 自定义时长均在启动 7ms 后被替换成 ~810ms 默认慢滚动）。
+    animateDirectTabSwitch(targetItem, pageDelta)
 }
 
 private fun ViewPager2.animateDirectTabSwitch(targetItem: Int, pageDelta: Int) {
@@ -485,7 +516,7 @@ private fun ViewPager2.animateDirectTabSwitch(targetItem: Int, pageDelta: Int) {
     translationY = startTranslationY
 
     animate()
-        .setDuration(TAB_DIRECT_SWITCH_OUT_DURATION_MS + TAB_DIRECT_SWITCH_IN_DURATION_MS)
+        .setDuration(TAB_DIRECT_SWITCH_TOTAL_DURATION_MS)
         .translationX(0f)
         .translationY(0f)
         .start()

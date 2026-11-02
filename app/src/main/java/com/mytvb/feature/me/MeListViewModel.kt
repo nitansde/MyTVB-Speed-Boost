@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mytvb.MyBLBLApplication
 import com.mytvb.R
+import com.mytvb.model.common.CursorModel
 import com.mytvb.model.video.HistoryVideoModel
 import com.mytvb.model.video.VideoModel
 import com.mytvb.repository.UserRepository
@@ -22,6 +23,9 @@ class MeListViewModel(
 ) : ViewModel() {
     private var lastLoadedAt = 0L
 
+    // 与 MeListFragment 的 pageSize 保持一致（首页拉取条数）
+    private val historyPageSize = 20
+
     private val _uiState = MutableStateFlow(MeListUiState())
     val uiState: StateFlow<MeListUiState> = _uiState.asStateFlow()
 
@@ -34,10 +38,19 @@ class MeListViewModel(
     private val _hasMore = MutableStateFlow(true)
     val hasMore: StateFlow<Boolean> = _hasMore.asStateFlow()
 
+    /** 历史页「继续观看」推荐；null=不可用（接口无数据/结构未收录解析失败），UI 隐藏横条。 */
+    private val _continuationVideos = MutableStateFlow<List<HistoryVideoModel>?>(null)
+    val continuationVideos: StateFlow<List<HistoryVideoModel>?> = _continuationVideos.asStateFlow()
+
+    // 历史游标三元组（官方文档：max+business+view_at 类似链表 next 指针）。
+    // 只带 view_at 时同一秒的相邻条目定位不了边界，跨页会丢/重条目（79/80 现象的根源）。
     private var historyCursorViewAt: Long = 0
+    private var historyCursorMax: Long = 0
+    private var historyCursorBusiness: String = ""
     private var lastHistoryPayloadSignature = ""
     private var lastLaterPayloadSignature = ""
     private var loadJob: Job? = null
+    private var silentRefreshJob: Job? = null
     private var requestSerial = 0
     private var activeRequestId = 0
 
@@ -64,6 +77,16 @@ class MeListViewModel(
 
     fun isLoggedIn(): Boolean = userRepository.isLoggedIn()
 
+    /** 历史页「继续观看」；失败静默（无推荐是常态，不占错误通道）。 */
+    fun loadHistoryContinuation() {
+        if (!userRepository.isLoggedIn()) return
+        viewModelScope.launch {
+            runCatching { userRepository.getHistoryContinuation() }
+                .onSuccess { _continuationVideos.value = it }
+                .onFailure { AppLog.d("MePerf", "historyContinuation failed: ${it.message}") }
+        }
+    }
+
     fun loadHistory(page: Int, pageSize: Int) {
         val restartFirstPage = page <= 1
         if (_loading.value && !restartFirstPage) {
@@ -87,6 +110,8 @@ class MeListViewModel(
 
             if (page == 1) {
                 historyCursorViewAt = 0
+                historyCursorMax = 0
+                historyCursorBusiness = ""
             }
 
             val t0 = System.currentTimeMillis()
@@ -97,7 +122,12 @@ class MeListViewModel(
                 // 否则 ?: 的优先级会让命中分支跳过整个成功处理链。
                 val response = (if (page == 1) feedPrewarmer.takeHistory() else null)
                     ?.let { Result.success(it) }
-                    ?: userRepository.getHistory(historyCursorViewAt, pageSize)
+                    ?: userRepository.getHistory(
+                        viewAt = historyCursorViewAt,
+                        pageSize = pageSize,
+                        max = historyCursorMax,
+                        business = historyCursorBusiness
+                    )
                 response
                     .onSuccess { response ->
                     if (!isActiveRequest(requestId)) {
@@ -118,15 +148,22 @@ class MeListViewModel(
                         val signature = historyListSignature(merged)
                         if (signature == lastHistoryPayloadSignature) {
                             AppLog.d("MePerf", "loadHistory: 跳过重复payload, page=$page, items=${merged.size}")
-                            _hasMore.value = rawList.size >= pageSize
+                            // 即使跳过渲染也必须推进游标：不推进的话下一页仍带旧游标请求，
+                            // 服务端原样重发同页 → 永远跳过 → 列表卡死不再增长。
+                            applyHistoryCursor(response.data.cursor, rawList)
+                            if (page > 1) {
+                                // 翻页却零新增（跨页去重后与已有完全一致）：服务端在重复发同页，
+                                // 再翻下去只会循环，直接判到底。
+                                _hasMore.value = false
+                            } else {
+                                _hasMore.value = rawList.size >= pageSize
+                            }
                             lastLoadedAt = System.currentTimeMillis()
                             return@onSuccess
                         }
                         lastHistoryPayloadSignature = signature
                         _uiState.value = _uiState.value.copy(historyVideos = merged)
-                        historyCursorViewAt = response.data.cursor?.viewAt
-                            ?: rawList.lastOrNull()?.viewAt
-                            ?: 0L
+                        applyHistoryCursor(response.data.cursor, rawList)
                         _hasMore.value = rawList.size >= pageSize
                         lastLoadedAt = System.currentTimeMillis()
                     } else {
@@ -146,6 +183,142 @@ class MeListViewModel(
                 }
             } finally {
                 finishRequest(requestId)
+            }
+        }
+    }
+
+    /**
+     * 静默刷新历史进度（从播放器返回时调用）：
+     * 重拉首页后按 itemKey 保序合并进现有列表——只覆盖匹配项的进度等字段，
+     * 顺序不变、不增不删，列表/焦点零扰动。不占用 loading/error/cursor/请求串号体系，
+     * 失败静默吞（下次手动刷新自愈）。
+     */
+    fun silentRefreshHistoryProgress() {
+        if (!userRepository.isLoggedIn()) {
+            AppLog.d("MePerf", "silentRefreshHistory: skip, not logged in")
+            return
+        }
+        if (_uiState.value.historyVideos.isEmpty()) {
+            AppLog.d("MePerf", "silentRefreshHistory: skip, empty list")
+            return
+        }
+        if (_loading.value) {
+            AppLog.d("MePerf", "silentRefreshHistory: skip, loading in flight")
+            return
+        }
+        silentRefreshJob?.cancel()
+        silentRefreshJob = viewModelScope.launch {
+            try {
+                val t0 = System.currentTimeMillis()
+                AppLog.d("MePerf", "silentRefreshHistory: request first page")
+                // 不吃 feedPrewarmer 预热缓存：那是冷启动抓的旧数据，这里要服务端最新进度
+                val response = userRepository.getHistory(0L, historyPageSize)
+                response
+                    .onSuccess { response ->
+                        // 期间正常加载已启动则丢弃，正常加载的结果更权威
+                        if (_loading.value) {
+                            AppLog.d("MePerf", "silentRefreshHistory: drop, normal load took over")
+                            return@onSuccess
+                        }
+                        if (!response.isSuccess || response.data == null) {
+                            AppLog.e("MePerf", "silentRefreshHistory: code=${response.code}")
+                            return@onSuccess
+                        }
+                        // 应用时才读当前列表做基底，避免请求期间删除项被旧快照写回
+                        val current = _uiState.value.historyVideos
+                        if (current.isEmpty()) {
+                            AppLog.d("MePerf", "silentRefreshHistory: drop, list cleared during request")
+                            return@onSuccess
+                        }
+                        val freshByKey = response.data.list
+                            .filter { it.covers == null }
+                            .distinctBy(::historyItemKey)
+                            .associateBy(::historyItemKey)
+                        val merged = current.map { freshByKey[historyItemKey(it)] ?: it }
+                        if (merged == current) {
+                            AppLog.d("MePerf", "silentRefreshHistory: no diff, items=${merged.size}, cost=${System.currentTimeMillis() - t0}ms")
+                            return@onSuccess
+                        }
+                        val changed = merged.zip(current)
+                            .count { (new, old) -> new != old }
+                        AppLog.d("MePerf", "silentRefreshHistory: applied, items=${merged.size}, changed=$changed, cost=${System.currentTimeMillis() - t0}ms")
+                        lastHistoryPayloadSignature = historyListSignature(merged)
+                        _uiState.value = _uiState.value.copy(historyVideos = merged)
+                    }
+                    .onFailure { exception ->
+                        if (exception is CancellationException) {
+                            throw exception
+                        }
+                        AppLog.e("MePerf", "silentRefreshHistory: failed, ${exception.message}")
+                    }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                AppLog.e("MePerf", "silentRefreshHistory: failed, ${t.message}")
+            }
+        }
+    }
+
+    /**
+     * 静默刷新「稍后观看」进度（从播放器返回时调用）：
+     * 与 [silentRefreshHistoryProgress] 同语义——重拉后按 itemKey 保序合并进现有列表，
+     * 只覆盖匹配项的进度等字段，顺序不变、不增不删，列表/焦点零扰动。失败静默吞。
+     */
+    fun silentRefreshLaterWatchProgress() {
+        if (!userRepository.isLoggedIn()) {
+            AppLog.d("MePerf", "silentRefreshLater: skip, not logged in")
+            return
+        }
+        if (_uiState.value.laterVideos.isEmpty()) {
+            AppLog.d("MePerf", "silentRefreshLater: skip, empty list")
+            return
+        }
+        if (_loading.value) {
+            AppLog.d("MePerf", "silentRefreshLater: skip, loading in flight")
+            return
+        }
+        silentRefreshJob?.cancel()
+        silentRefreshJob = viewModelScope.launch {
+            try {
+                val t0 = System.currentTimeMillis()
+                AppLog.d("MePerf", "silentRefreshLater: request")
+                val response = userRepository.getLaterWatch()
+                response
+                    .onSuccess { response ->
+                        // 期间正常加载已启动则丢弃，正常加载的结果更权威
+                        if (_loading.value) {
+                            AppLog.d("MePerf", "silentRefreshLater: drop, normal load took over")
+                            return@onSuccess
+                        }
+                        if (!response.isSuccess || response.data == null) {
+                            AppLog.e("MePerf", "silentRefreshLater: code=${response.code}")
+                            return@onSuccess
+                        }
+                        val current = _uiState.value.laterVideos
+                        if (current.isEmpty()) {
+                            AppLog.d("MePerf", "silentRefreshLater: drop, list cleared during request")
+                            return@onSuccess
+                        }
+                        val freshByKey = response.data.list.associateBy(::videoItemKey)
+                        val merged = current.map { freshByKey[videoItemKey(it)] ?: it }
+                        if (merged == current) {
+                            AppLog.d("MePerf", "silentRefreshLater: no diff, items=${merged.size}, cost=${System.currentTimeMillis() - t0}ms")
+                            return@onSuccess
+                        }
+                        val changed = merged.zip(current)
+                            .count { (new, old) -> new != old }
+                        AppLog.d("MePerf", "silentRefreshLater: applied, items=${merged.size}, changed=$changed, cost=${System.currentTimeMillis() - t0}ms")
+                        lastLaterPayloadSignature = videoListSignature(merged)
+                        _uiState.value = _uiState.value.copy(laterVideos = merged)
+                    }
+                    .onFailure { exception ->
+                        if (exception is CancellationException) {
+                            throw exception
+                        }
+                        AppLog.e("MePerf", "silentRefreshLater: failed, ${exception.message}")
+                    }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                AppLog.e("MePerf", "silentRefreshLater: failed, ${t.message}")
             }
         }
     }
@@ -256,6 +429,15 @@ class MeListViewModel(
         return System.currentTimeMillis() - lastLoadedAt >= ttlMs
     }
 
+    /** 用服务端返回的 cursor（或页尾兜底）推进历史游标三元组。 */
+    private fun applyHistoryCursor(cursor: CursorModel?, rawList: List<HistoryVideoModel>) {
+        historyCursorViewAt = cursor?.viewAt
+            ?: rawList.lastOrNull()?.viewAt
+            ?: 0L
+        historyCursorMax = cursor?.max ?: 0L
+        historyCursorBusiness = cursor?.business.orEmpty()
+    }
+
     private fun historyItemKey(item: HistoryVideoModel): String {
         return when {
             item.bvid.isNotBlank() -> "bvid:${item.bvid}"
@@ -271,15 +453,18 @@ class MeListViewModel(
         }
     }
 
+    private fun videoItemKey(item: VideoModel): String {
+        return when {
+            item.bvid.isNotBlank() -> "bvid:${item.bvid}"
+            item.aid > 0L -> "aid:${item.aid}"
+            else -> "title:${item.title}|cover:${item.coverUrl}"
+        }
+    }
+
     private fun videoListSignature(items: List<VideoModel>): String {
         if (items.isEmpty()) return "empty"
         return items.joinToString(separator = "|") { item ->
-            val key = when {
-                item.bvid.isNotBlank() -> "bvid:${item.bvid}"
-                item.aid > 0L -> "aid:${item.aid}"
-                else -> "title:${item.title}|cover:${item.coverUrl}"
-            }
-            "$key:${item.title.hashCode()}:${item.viewCount}:${item.danmakuCount}:${item.historyProgress}:${item.coverUrl.hashCode()}"
+            "${videoItemKey(item)}:${item.title.hashCode()}:${item.viewCount}:${item.danmakuCount}:${item.historyProgress}:${item.coverUrl.hashCode()}"
         }
     }
 }

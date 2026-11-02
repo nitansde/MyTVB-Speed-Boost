@@ -6,12 +6,14 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
 import android.widget.ImageView
 import android.os.SystemClock
@@ -106,7 +108,8 @@ object ImageLoader {
         val diskCacheHit: Boolean
     )
 
-    private data class FetchedBytes(
+    /** 网络取回的原始字节与磁盘缓存命中标记。 */
+    data class FetchedBytes(
         val bytes: ByteArray,
         val diskCacheHit: Boolean
     )
@@ -176,6 +179,83 @@ object ImageLoader {
             priority = priority
         )
     }
+
+    /** 原始尺寸加载（评论图片查看器等全屏场景），不做图床尺寸后缀优化。 */
+    fun loadOriginal(
+        imageView: ImageView,
+        url: String?,
+        priority: Priority = Priority.VISIBLE_HIGH
+    ) {
+        loadInto(
+            imageView = imageView,
+            url = normalizeUrl(url),
+            placeholderRes = 0,
+            errorRes = 0,
+            priority = priority
+        )
+    }
+
+    /** 评论图片缩略图（评论面板），圆角与回复预览框一致（px10）。 */
+    fun loadCommentPicture(
+        imageView: ImageView,
+        url: String?,
+        priority: Priority = Priority.NORMAL
+    ) {
+        val optimizedUrl = buildOptimizedCommonImageUrl(url)
+        val normalizedUrl = normalizeUrl(url)
+        val radiusPx = imageView.context.resources.getDimensionPixelSize(R.dimen.px10).toFloat()
+        loadInto(imageView, optimizedUrl, 0, 0,
+            fallbackUrl = if (optimizedUrl != normalizedUrl) normalizedUrl else null,
+            cornerRadius = radiusPx,
+            priority = priority
+        )
+    }
+
+    /**
+     * 评论图片大图查看器：
+     * - URL 按屏幕宽请求尺寸档位（GIF 除外——格式后缀会被 CDN 转成静图，保动画须原图）；
+     * - 先用已缓存的列表缩略图作占位，避免白屏干等，原图到达后替换；
+     * - 档位后缀异常时回退原始 URL（fallbackUrl 链路与其他 load 一致）。
+     */
+    fun loadCommentViewerPicture(
+        imageView: ImageView,
+        url: String?,
+        priority: Priority = Priority.VISIBLE_HIGH
+    ) {
+        val normalizedUrl = normalizeUrl(url)
+        val optimizedUrl = buildOptimizedViewerImageUrl(imageView, normalizedUrl)
+        val thumb = peekCommentPicture(url)
+        if (thumb != null) {
+            // 用 setImageDrawable 而非 setImageBitmap：查看器的 setImageBitmap 会用 bitmap
+            // 自身宽高覆盖布局 ratio，_1c 方图占位会把原图比例的布局拉成 1:1 再弹回。
+            imageView.setImageDrawable(BitmapDrawable(imageView.resources, thumb))
+        }
+        loadInto(
+            imageView = imageView,
+            url = optimizedUrl,
+            placeholderRes = 0,
+            errorRes = 0,
+            fallbackUrl = if (optimizedUrl != normalizedUrl) normalizedUrl else null,
+            priority = priority,
+            keepCurrentDrawable = thumb != null
+        )
+    }
+
+    /**
+     * 评论图片缩略图的内存缓存查询（与 [loadCommentPicture] 同 key，绝不触发网络）：
+     * 大图查看器用它先显低清占位。
+     */
+    fun peekCommentPicture(url: String?): Bitmap? {
+        val optimizedUrl = buildOptimizedCommonImageUrl(url)
+        if (optimizedUrl.isBlank()) return null
+        return cache.get(optimizedUrl)
+    }
+
+    /**
+     * 网络取图字节（64MB 磁盘缓存 + B 站 CDN host 容错，不解码、不进 bitmap 内存缓存）：
+     * 供表情等自解码场景复用图片磁盘缓存，必须在工作线程调用。
+     */
+    fun fetchImageBytes(url: String): FetchedBytes = fetchBytes(url)
 
     fun loadDrawableRes(
         imageView: ImageView,
@@ -512,10 +592,14 @@ object ImageLoader {
         priority: Priority = Priority.NORMAL,
         onSuccess: ((Bitmap) -> Unit)? = null,
         onError: (() -> Unit)? = null,
-        deferUntilPreDraw: Boolean = false
+        deferUntilPreDraw: Boolean = false,
+        keepCurrentDrawable: Boolean = false
     ) {
         val ctx = imageView.context
         if (ctx is Activity && ctx.isDestroyed) return
+
+        // 圆角走 view outline 裁剪（屏幕像素口径），不画进 bitmap：见 applyCoverCornerClip
+        applyCoverCornerClip(imageView, cornerRadius)
 
         // URL 为空：清空
         if (url.isBlank()) {
@@ -540,7 +624,7 @@ object ImageLoader {
             clearPreDrawDeferredLoad(imageView)
         }
 
-        transformCacheKey(url, circleCrop, cornerRadius)?.let { key ->
+        transformCacheKey(url, circleCrop)?.let { key ->
             val transformedCached = cache.get(key)
             if (transformedCached != null) {
                 AppLog.i(TAG, "cover transform memory hit url=${url.takeLast(50)}")
@@ -554,14 +638,19 @@ object ImageLoader {
         val cached = cache.get(url)
         if (cached != null) {
             AppLog.i(TAG, "cover memory hit url=${url.takeLast(50)}")
-            imageView.setImageBitmap(applyTransform(url, cached, circleCrop, cornerRadius))
+            imageView.setImageBitmap(applyTransform(url, cached, circleCrop))
             onSuccess?.invoke(cached)
             return
         }
 
-        // 设占位图
-        if (placeholderRes != 0) imageView.setImageResource(placeholderRes)
-        else if (imageView.drawable !== placeholder) imageView.setImageDrawable(placeholder)
+        // 设占位图（keepCurrentDrawable：调用方已塞好低清占位，如大图查看器先显缩略图）
+        if (keepCurrentDrawable && imageView.drawable != null) {
+            // 保留当前 drawable，不覆盖
+        } else if (placeholderRes != 0) {
+            imageView.setImageResource(placeholderRes)
+        } else if (imageView.drawable !== placeholder) {
+            imageView.setImageDrawable(placeholder)
+        }
 
         if (!imageView.isAttachedToWindow) {
             deferLoadUntilAttached(imageView, url) {
@@ -576,7 +665,8 @@ object ImageLoader {
                     priority = priority,
                     onSuccess = onSuccess,
                     onError = onError,
-                    deferUntilPreDraw = deferUntilPreDraw
+                    deferUntilPreDraw = deferUntilPreDraw,
+                    keepCurrentDrawable = keepCurrentDrawable
                 )
             }
             return
@@ -595,7 +685,8 @@ object ImageLoader {
                     priority = priority,
                     onSuccess = onSuccess,
                     onError = onError,
-                    deferUntilPreDraw = false
+                    deferUntilPreDraw = false,
+                    keepCurrentDrawable = keepCurrentDrawable
                 )
             }
             return
@@ -626,7 +717,7 @@ object ImageLoader {
                         var applyMs = 0L
                         if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
                             val applyStartMs = SystemClock.elapsedRealtime()
-                            imageView.setImageBitmap(applyTransform(url, bmp, circleCrop, cornerRadius))
+                            imageView.setImageBitmap(applyTransform(url, bmp, circleCrop))
                             applyMs = SystemClock.elapsedRealtime() - applyStartMs
                         }
                         AppLog.i(TAG, "cover loaded: elapsed=${SystemClock.elapsedRealtime() - startMs}ms await=${awaitMs}ms queue=${data.queueMs}ms fetch=${fetchMs}ms decode=${decodeMs}ms apply=${applyMs}ms priority=${data.priority} shared=${request.reused} diskCache=${data.diskCacheHit} bytes=${bytes.size} url=${url.takeLast(50)}")
@@ -1142,24 +1233,48 @@ object ImageLoader {
 
     // ---------- 变换 ----------
 
-    private fun applyTransform(url: String, bmp: Bitmap, circleCrop: Boolean, cornerRadius: Float): Bitmap {
-        val key = transformCacheKey(url, circleCrop, cornerRadius) ?: return bmp
+    private fun applyTransform(url: String, bmp: Bitmap, circleCrop: Boolean): Bitmap {
+        if (!circleCrop) return bmp
+        val key = transformCacheKey(url, circleCrop) ?: return bmp
         cache.get(key)?.let { return it }
-        val transformed = when {
-            circleCrop -> circleCrop(bmp)
-            cornerRadius > 0f -> roundCorners(bmp, cornerRadius)
-            else -> bmp
-        }
-        if (transformed !== bmp) {
-            cache.put(key, transformed)
-        }
+        val transformed = circleCrop(bmp)
+        cache.put(key, transformed)
         return transformed
     }
 
-    private fun transformCacheKey(url: String, circleCrop: Boolean, cornerRadius: Float): String? {
-        if (circleCrop) return "$url#circle"
-        if (cornerRadius > 0f) return "$url#round:${cornerRadius.toInt()}"
-        return null
+    /** 圆角不进 transform 缓存：圆角由 view 的 outline 裁剪负责（见 applyCoverCornerClip），
+     *  同一张图能被不同尺寸的 ImageView 复用，无需按半径各存一份。 */
+    private fun transformCacheKey(url: String, circleCrop: Boolean): String? =
+        if (circleCrop) "$url#circle" else null
+
+    /**
+     * 封面圆角交由 view 的 outline 裁剪，半径是与角标同一套的屏幕像素值。
+     *
+     * 从前圆角是画进 bitmap 的：bitmap 装进卡片时按 centerCrop 缩小，圆角同比
+     * 缩水（如 320w 图源缩到约 180px 宽，px15 只剩一半），而贴着封面角的角标是
+     * 矢量背景、恒为 px15，角标圆角处就漏出一点封面图。outline 裁剪不随图源尺寸
+     * 变化，与角标、卡片圆角恒等，顺带把占位图与 GIF 图源一起裁住。
+     */
+    private fun applyCoverCornerClip(imageView: ImageView, cornerRadius: Float) {
+        if (cornerRadius <= 0f) return
+        val current = imageView.outlineProvider
+        if (current !is RoundedCoverOutlineProvider ||
+            current.radius != cornerRadius ||
+            !imageView.clipToOutline
+        ) {
+            imageView.outlineProvider = RoundedCoverOutlineProvider(cornerRadius)
+            imageView.clipToOutline = true
+            imageView.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                view.invalidateOutline()
+            }
+        }
+        imageView.invalidateOutline()
+    }
+
+    private class RoundedCoverOutlineProvider(val radius: Float) : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            outline.setRoundRect(0, 0, view.width, view.height, radius)
+        }
     }
 
     private fun circleCrop(src: Bitmap): Bitmap {
@@ -1174,15 +1289,6 @@ object ImageLoader {
         canvas.translate(-x.toFloat(), -y.toFloat())
         val r = size / 2f
         canvas.drawCircle(x + r, y + r, r, paint)
-        return result
-    }
-
-    private fun roundCorners(src: Bitmap, radius: Float): Bitmap {
-        val result = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(result)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        paint.shader = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-        canvas.drawRoundRect(0f, 0f, src.width.toFloat(), src.height.toFloat(), radius, radius, paint)
         return result
     }
 
@@ -1322,6 +1428,18 @@ object ImageLoader {
             else -> screenWidth
         }.coerceIn(480, 2560)
         return appendImageSuffix(normalized, "@${targetW}w.webp")
+    }
+
+    /**
+     * 评论图片大图查看器档位：按屏幕宽请求等比大图（CDN 不放大小图），
+     * 上限 2560 与通栏横幅一致。GIF 必须绕过——格式后缀会被 CDN 转成 webp 静图丢动画。
+     */
+    private fun buildOptimizedViewerImageUrl(imageView: ImageView, url: String): String {
+        if (!isBilibiliImageUrl(url)) return url
+        if (url.substringBefore('?').endsWith(".gif", ignoreCase = true)) return url
+        val screenWidth = imageView.resources.displayMetrics.widthPixels
+        val targetW = screenWidth.coerceIn(1048, 2560)
+        return appendImageSuffix(url, "@${targetW}w.webp")
     }
 
     private fun buildOptimizedAvatarUrl(url: String?): String {

@@ -21,6 +21,8 @@
 
     <!-- ===== adapter：列表項綁定文字 ===== -->
     <string name="adapter_watched_complete">已看完</string>
+    <string name="adapter_live_streaming">直播中</string>
+    <string name="adapter_live_not_started">未開播</string>
     <string name="adapter_portrait">直式</string>
     <string name="adapter_favorited_at_format">收藏於%1$s</string>
     <string name="adapter_default_sign">這個人很懶，什麼都沒寫</string>
@@ -100,10 +102,11 @@
     <string name="model_series_variety">綜藝</string>
     <string name="model_search_order_total_rank">綜合排序</string>
     <string name="model_search_order_click">最多點閱</string>
+    <string name="space_order_most_played">最多播放</string>
+    <string name="space_sort_oldest_first">最早發布</string>
     <string name="model_search_order_pub_date">最新發布</string>
     <string name="model_search_order_dm">最多彈幕</string>
     <string name="model_search_order_most_collection">最多收藏</string>
-    <string name="model_search_order_most_comment">最多留言</string>
 
     <!-- ===== core：通用基礎設施文案（時間/數字/徽章/青少年模式） ===== -->
     <string name="core_badge_charge_exclusive">充電專屬</string>
@@ -130,13 +133,6 @@
     <string name="x5_install_failed_code_format">安裝失敗(code:%1$d)，點按重試</string>
     <string name="x5_install_unsupported">安裝後 canLoadX5 仍為 false，可能裝置不支援</string>
     <string name="x5_install_error_format">安裝異常: %1$s</string>
-
-    <!-- ===== debug：除錯日誌頁 ===== -->
-    <string name="debug_export">匯出</string>
-    <string name="debug_export_success">匯出成功</string>
-    <string name="debug_export_success_message_format">日誌已儲存到：\n%1$s\n\n可用檔案管理器進入該路徑查看，或用 adb pull 取出。</string>
-    <string name="debug_export_failed_format">匯出失敗: %1$s</string>
-    <string name="debug_got_it">知道了</string>
 
     <!-- ===== layout 佔位/標題 ===== -->
     <string name="cell_title_placeholder">標題標題標題標題標題標題標題標題標題</string>

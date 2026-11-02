@@ -43,8 +43,12 @@
 
     <!-- 播放器：空降助手（跳过片段） -->
     <string name="player_skip_segment_toast_format">已跳过：%1$s</string>
+    <string name="player_mute_segment_toast_format">已静音：%1$s</string>
     <string name="player_sponsor_category_sponsor">赞助/恰饭</string>
     <string name="player_sponsor_category_intro">过场/开场动画</string>
+    <!-- 官方片头片尾（pgc playurl clip_info_list），区别于空降助手社区数据 -->
+    <string name="official_clip_op">片头</string>
+    <string name="official_clip_ed">片尾</string>
     <string name="player_sponsor_category_outro">鸣谢/结束画面</string>
     <string name="player_sponsor_category_self_promo">无偿/自我推广</string>
     <string name="player_sponsor_category_interaction">三连/互动提醒</string>
@@ -97,4 +101,34 @@
     <string name="series_error_timeline_failed">时间线加载失败</string>
     <string name="series_error_recommend_failed">推荐加载失败</string>
     <string name="player_hdr_unsupported_hint">电视或播放设备可能不支持「%1$s」，若播放异常请切回其他画质</string>
+    <string name="player_audio_track_silent_hint">设备不支持「%1$s」解码，已保持当前音轨</string>
+    <string name="player_quality_switching_hint">正在为您切换到「%1$s」，请稍候…</string>
+    <string name="player_quality_switched_hint">已切换至「%1$s」</string>
+
+    <!-- 同时观看人数 / Online watching count -->
+    <string name="online_watching_format">%1$s人正在看</string>
+
+    <!-- 视频评论 / Video comments -->
+    <string name="player_comment_title">评论</string>
+    <string name="player_comment_title_with_count_format">评论(%1$s)</string>
+    <string name="player_comment_sort_hot">热门</string>
+    <string name="player_comment_sort_new">最新</string>
+    <string name="player_comment_loading">加载中…</string>
+    <string name="player_comment_empty">暂无评论</string>
+    <string name="player_comment_load_failed">评论加载失败</string>
+    <string name="player_comment_thread_empty">暂无回复</string>
+    <string name="player_comment_thread_title">评论详情</string>
+    <string name="player_comment_thread_section">相关回复</string>
+    <string name="player_comment_thread_section_format">相关回复共%1$s条</string>
+    <string name="player_comment_level_accessibility">用户等级 %1$d</string>
+    <string name="player_comment_level_senior_accessibility">硬核会员，用户等级 %1$d</string>
+    <string name="player_comment_note_tag">笔记</string>
+    <string name="player_comment_up_liked">UP主觉得很赞</string>
+    <string name="player_comment_top_tag">置顶</string>
+    <string name="player_comment_no_aid">视频信息未加载</string>
+    <string name="player_comment_expand">展开</string>
+    <string name="player_comment_collapse">收起</string>
+    <string name="player_comment_view_all_replies_format">查看全部 %1$s 条回复</string>
+    <string name="player_comment_view_all_replies_long_press_format">长按查看全部 %1$s 条回复</string>
+    <string name="player_comment_note_image_loading">加载图片中…</string>
 </resources>

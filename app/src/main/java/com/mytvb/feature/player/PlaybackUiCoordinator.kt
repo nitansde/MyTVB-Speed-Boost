@@ -29,9 +29,11 @@ class PlaybackUiCoordinator {
         None,
         Settings,
         Episode,
+        Chapter,
         Related,
         Action,
         Owner,
+        Comment,
         NextUp,
         Interaction,
         ResumeHint
@@ -251,9 +253,11 @@ class PlaybackUiCoordinator {
     private fun handlePanelOpened(panel: PanelType) {
         panelState = when (panel) {
             PanelType.EPISODE -> PanelState.Episode
+            PanelType.CHAPTER -> PanelState.Chapter
             PanelType.RELATED -> PanelState.Related
             PanelType.ACTION -> PanelState.Action
             PanelType.OWNER -> PanelState.Owner
+            PanelType.COMMENT -> PanelState.Comment
             PanelType.NEXT_UP -> PanelState.NextUp
             PanelType.INTERACTION -> PanelState.Interaction
             PanelType.RESUME_HINT -> PanelState.ResumeHint
@@ -263,8 +267,10 @@ class PlaybackUiCoordinator {
         hudState = HudState.Panel
         focusOwner = when (panel) {
             PanelType.EPISODE,
+            PanelType.CHAPTER,
             PanelType.ACTION,
-            PanelType.OWNER -> FocusOwner.Dialog
+            PanelType.OWNER,
+            PanelType.COMMENT -> FocusOwner.Dialog
             PanelType.RELATED,
             PanelType.NEXT_UP,
             PanelType.SETTINGS -> FocusOwner.Panel
@@ -373,6 +379,10 @@ class PlaybackUiCoordinator {
     fun handleBackPress(
         isSettingShowing: Boolean,
         hideSetting: () -> Unit,
+        isEndPanelShowing: Boolean = false,
+        exitPlayerFromEndPanel: () -> Unit = {},
+        isAutoPlayPending: Boolean = false,
+        cancelAutoPlayAndShowEndPanel: () -> Unit = {},
         isControllerFullyVisible: Boolean,
         hideController: () -> Unit,
         hidePanel: () -> Unit,
@@ -380,6 +390,11 @@ class PlaybackUiCoordinator {
     ) {
         when {
             isSettingShowing -> hideSetting()
+            // 播完推荐页按返回=直接退出播放器：视频已播完，返回意图就是离开，
+            // 不再先关面板多留一级（PlayerActivity 同时跳过「再按一次退出」确认）
+            isEndPanelShowing -> exitPlayerFromEndPanel()
+            // 播完连播倒计时中按返回：取消连播并展示播放结束推荐页（优先于关控制栏/退出）
+            isAutoPlayPending -> cancelAutoPlayAndShowEndPanel()
             hasVisiblePanel() -> hidePanel()
             isControllerFullyVisible -> hideController()
             else -> exitPlayer()

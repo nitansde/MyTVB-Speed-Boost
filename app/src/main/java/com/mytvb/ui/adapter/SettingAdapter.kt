@@ -125,25 +125,59 @@ class SettingAdapter(
                 if (position == RecyclerView.NO_POSITION) {
                     return@setOnFocusChangeListener
                 }
+                val row = currentList.getOrNull(position)
                 if (hasFocus) {
                     val oldFocused = focusedPosition
                     focusedPosition = position
-                    if (oldFocused != RecyclerView.NO_POSITION && oldFocused != position) {
-                        notifyItemChanged(oldFocused, PAYLOAD_FOCUS)
+                    // 同步应用焦点样式：只走 notifyItemChanged 会晚一帧重绑，
+                    // 这一帧里会先画出复用 view 残留的按下态（亮紫方块）
+                    if (row is SettingRow.Item) {
+                        bindFocusState(true, row.slot)
                     }
-                    notifyItemChanged(position, PAYLOAD_FOCUS)
+                    if (oldFocused != RecyclerView.NO_POSITION && oldFocused != position) {
+                        notifyFocusChanged(oldFocused)
+                    }
+                    notifyFocusChanged(position)
                     return@setOnFocusChangeListener
                 }
                 if (focusedPosition == position) {
                     focusedPosition = RecyclerView.NO_POSITION
-                    notifyItemChanged(position, PAYLOAD_FOCUS)
+                    if (row is SettingRow.Item) {
+                        bindFocusState(false, row.slot)
+                    }
+                    notifyFocusChanged(position)
                 }
             }
+        }
+
+        /**
+         * 布局/滚动计算中禁止 notifyItemChanged（RecyclerView assertNotInLayoutOrScroll 直接抛
+         * IllegalStateException 闪退）：失焦可能被布局过程中的 scrap 回收 clearFocus 链条间接触发
+         * （dispatchLayoutStep3 → removeAndRecycleScrapInt → removeDetachedView → clearFocus），
+         * 此时上面的 bindFocusState 已同步把样式改到 view 上，notify 只是冗余的重绑保险，跳过即可。
+         */
+        private fun notifyFocusChanged(position: Int) {
+            val recyclerView = itemView.parent as? RecyclerView ?: return
+            if (recyclerView.isComputingLayout) {
+                return
+            }
+            notifyItemChanged(position, PAYLOAD_FOCUS)
         }
 
         fun bind(row: SettingRow.Item) {
             bindContent(row)
             bindFocusState(bindingAdapterPosition == focusedPosition, row.slot)
+        }
+
+        /**
+         * 清掉 view 复用/焦点转移时残留的暂态：item 被触摸滑动或按下后，
+         * pressed 等状态会跟着被回收的 view 带到新位置，压过焦点背景的 focused 样式。
+         */
+        private fun clearTransientStates() {
+            binding.clickView.isPressed = false
+            binding.clickView.isActivated = false
+            binding.clickView.isSelected = false
+            binding.clickView.jumpDrawablesToCurrentState()
         }
 
         fun bindContent(row: SettingRow.Item) {
@@ -152,6 +186,7 @@ class SettingAdapter(
         }
 
         fun bindFocusState(isFocused: Boolean, slot: Int) {
+            clearTransientStates()
             binding.iconArrow.alpha = if (isFocused) 1f else 0.6f
             binding.tvInfo.alpha = if (isFocused) 1f else 0.8f
             if (isFocused) {

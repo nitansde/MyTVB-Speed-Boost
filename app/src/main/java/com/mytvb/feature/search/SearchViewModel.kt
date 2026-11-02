@@ -8,16 +8,19 @@ import com.mytvb.model.search.HotWordModel
 import com.mytvb.model.search.SearchAllCountWrapper
 import com.mytvb.model.search.SearchAllResponseData
 import com.mytvb.model.search.SearchCategoryItem
+import com.mytvb.model.search.SearchDefaultModel
 import com.mytvb.model.search.SearchItemModel
 import com.mytvb.model.search.SearchType
 import com.mytvb.model.search.SearchVideoOrder
 import com.mytvb.repository.SearchRepository
 import com.mytvb.core.common.log.AppLog
+import com.mytvb.network.api.BiliApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 class SearchViewModel(
     private val searchRepository: SearchRepository
@@ -36,6 +39,10 @@ class SearchViewModel(
     private val _suggestWords = MutableStateFlow<List<HotWordModel>>(emptyList())
     val suggestWords: StateFlow<List<HotWordModel>> = _suggestWords.asStateFlow()
 
+    /** 官方搜索框默认词（wbi/search/default），null 表示不可用（无 wbi key 或请求失败）。 */
+    private val _searchDefault = MutableStateFlow<SearchDefaultModel?>(null)
+    val searchDefault: StateFlow<SearchDefaultModel?> = _searchDefault.asStateFlow()
+
     private val _searchOverview = MutableStateFlow<SearchAllResponseData?>(null)
     val searchOverview: StateFlow<SearchAllResponseData?> = _searchOverview.asStateFlow()
 
@@ -53,6 +60,36 @@ class SearchViewModel(
     private var suggestJob: Job? = null
     private var activeKeyword: String = ""
 
+    /** 搜索用户条目「关注」按钮状态缓存（mid → 是否已关注），会话级。 */
+    private val relationStates = ConcurrentHashMap<Long, Boolean>()
+    private val relationInFlight = ConcurrentHashMap<Long, Boolean>()
+
+    fun cachedRelation(mid: Long): Boolean? = relationStates[mid]
+
+    /** 从用户空间等页面返回时失效缓存（用户可能在那里变更了关注状态）。 */
+    fun clearRelationCache() {
+        relationStates.clear()
+    }
+
+    /**
+     * 查询关注状态并回调；未登录/失败按「未关注」缓存，避免列表滚动重复请求。
+     */
+    fun queryRelation(mid: Long, onLoaded: (Boolean) -> Unit) {
+        relationStates[mid]?.let(onLoaded)
+        if (relationInFlight.putIfAbsent(mid, true) != null) return
+        viewModelScope.launch {
+            val followed = try {
+                (BiliApi.relationAttribute(mid) ?: 0) > 0
+            } catch (e: Exception) {
+                AppLog.w("SearchViewModel", "queryRelation mid=$mid failed: ${e.message}")
+                false
+            }
+            relationStates[mid] = followed
+            relationInFlight.remove(mid)
+            onLoaded(followed)
+        }
+    }
+
     fun loadHotSearch() {
         viewModelScope.launch {
             _hotSearchWords.value = searchRepository.loadHotSearchWords()
@@ -60,7 +97,13 @@ class SearchViewModel(
         }
     }
 
-    fun searchAll(keyword: String) {
+    fun loadSearchDefault() {
+        viewModelScope.launch {
+            _searchDefault.value = searchRepository.loadSearchDefault().getOrNull()
+        }
+    }
+
+    fun searchAll(keyword: String, videoOrder: SearchVideoOrder = SearchVideoOrder.TotalRank) {
         searchAllJob?.cancel()
         pageJobs.values.forEach(Job::cancel)
         pageJobs.clear()
@@ -80,7 +123,12 @@ class SearchViewModel(
             result.fold(
                 onSuccess = { overview ->
                     val categories = buildCategories(overview)
-                    val pageStates = buildInitialPageStates(overview, categories)
+                    val pageStates = buildInitialPageStates(overview, categories).toMutableMap()
+                    // 综合搜索接口不支持 order，非综合排序时视频首屏弃用其数据，
+                    // 交给 loadSearchPage 走 search/type 按 order 拉取第一页
+                    if (videoOrder != SearchVideoOrder.TotalRank) {
+                        pageStates[SearchType.Video] = SearchPageState()
+                    }
                     _searchOverview.value = overview
                     _searchPageStates.value = pageStates
                     _searchCategories.value = categories

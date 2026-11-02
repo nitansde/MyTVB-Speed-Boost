@@ -16,6 +16,10 @@ object ContentFilter {
     private const val KEY_MINOR_PROTECTION = "minor_protection"
     private const val KEY_BLOCKED_UP_NAMES = "blocked_up_names"
     private const val KEY_BLOCKED_VIDEO_KEYS = "blocked_video_keys"
+    // 直播专属黑名单：主播名/分区名。与视频侧 blocked_up_names 分开存储——
+    // 后者被 isVideoBlocked 无条件用于收藏/我的列表，直播「不感兴趣UP」若写入会连收藏夹视频一起藏掉
+    private const val KEY_BLOCKED_LIVE_ANCHORS = "blocked_live_anchors"
+    private const val KEY_BLOCKED_LIVE_AREAS = "blocked_live_areas"
 
     private val appSettings: AppSettingsDataStore get() = KoinPlatform.getKoin().get()
 
@@ -489,9 +493,10 @@ object ContentFilter {
         "秒懂",
         "虎狼之词",
         "虎狼之詞",
-        // 恐怖氛围风险词（"鬼/血"等宽泛单字也纳入，但仅在主体词同时命中时生效，靠组合判断规避误伤）
-        "鬼",
-        "血",
+        // 恐怖氛围风险词：仅在主体词同时命中时生效。不收"鬼/血"单字——正常标题的
+        // "血性/热血/超鬼/丝血反杀"会与"解说/丝"等主体词组合误拦（issue#108 电竞解说
+        // 标题"……血性……解说……"被拦），恐怖场景由鬼片/女鬼/丧尸/血腥等复合词兜底。
+        "血腥",
         "女鬼",
         "恶鬼",
         "惡鬼",
@@ -631,6 +636,52 @@ object ContentFilter {
     }
 
     @Suppress("UNUSED_PARAMETER")
+    fun getBlockedLiveAnchors(context: Context): Set<String> {
+        return appSettings.getCachedStringSet(KEY_BLOCKED_LIVE_ANCHORS)
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun addBlockedLiveAnchor(context: Context, name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        val existing = appSettings.getCachedStringSet(KEY_BLOCKED_LIVE_ANCHORS).toMutableSet()
+        if (existing.add(trimmed)) {
+            appSettings.putStringSetAsync(KEY_BLOCKED_LIVE_ANCHORS, existing)
+        }
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun removeBlockedLiveAnchor(context: Context, name: String) {
+        val existing = appSettings.getCachedStringSet(KEY_BLOCKED_LIVE_ANCHORS).toMutableSet()
+        if (existing.remove(name)) {
+            appSettings.putStringSetAsync(KEY_BLOCKED_LIVE_ANCHORS, existing)
+        }
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun getBlockedLiveAreas(context: Context): Set<String> {
+        return appSettings.getCachedStringSet(KEY_BLOCKED_LIVE_AREAS)
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun addBlockedLiveArea(context: Context, areaName: String) {
+        val trimmed = areaName.trim()
+        if (trimmed.isEmpty()) return
+        val existing = appSettings.getCachedStringSet(KEY_BLOCKED_LIVE_AREAS).toMutableSet()
+        if (existing.add(trimmed)) {
+            appSettings.putStringSetAsync(KEY_BLOCKED_LIVE_AREAS, existing)
+        }
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun removeBlockedLiveArea(context: Context, areaName: String) {
+        val existing = appSettings.getCachedStringSet(KEY_BLOCKED_LIVE_AREAS).toMutableSet()
+        if (existing.remove(areaName)) {
+            appSettings.putStringSetAsync(KEY_BLOCKED_LIVE_AREAS, existing)
+        }
+    }
+
+    @Suppress("UNUSED_PARAMETER")
     fun getBlockedVideoKeys(context: Context): Set<String> {
         return appSettings.getCachedStringSet(KEY_BLOCKED_VIDEO_KEYS)
     }
@@ -670,12 +721,14 @@ object ContentFilter {
         if (isVideoKeyBlocked(context, aid, bvid, title.orEmpty(), coverUrl)) {
             return true
         }
-        if (teenageMode != 0) return true
         val safeAuthorName = authorName.orEmpty()
         if (safeAuthorName.isNotEmpty() && isUpNameBlocked(context, safeAuthorName)) {
             return true
         }
+        // teenage_mode 仅在青少年保护开启时拦截：B 站给电竞解说等正常内容也打此标记，
+        // 不能无条件过滤（issue#108：UP 主投稿列表/搜索/历史全消失）。
         if (!isMinorProtectionEnabled(context)) return false
+        if (teenageMode != 0) return true
         if (typeId in BLOCKED_TYPE_IDS) return true
         val trimmedTypeName = typeName.orEmpty().trim().lowercase()
         if (trimmedTypeName.isNotEmpty() && trimmedTypeName in BLOCKED_TYPE_NAMES_LOWER) {
@@ -711,14 +764,15 @@ object ContentFilter {
         ) {
             return true
         }
-        if (teenageMode != 0) return true
         val safeAuthorName = authorName.orEmpty()
         if (safeAuthorName.isNotEmpty()) {
             val trimmed = safeAuthorName.trim()
             if (BLOCKED_UP_NAMES.any { it.equals(trimmed, ignoreCase = true) }) return true
             if (blockedUpNames.any { it.equals(trimmed, ignoreCase = true) }) return true
         }
+        // 与 isVideoBlocked 保持一致：teenage_mode 只在青少年保护开启时拦截。
         if (!minorProtectionEnabled) return false
+        if (teenageMode != 0) return true
         if (typeId in BLOCKED_TYPE_IDS) return true
         val trimmedTypeName = typeName.orEmpty().trim().lowercase()
         if (trimmedTypeName.isNotEmpty() && trimmedTypeName in BLOCKED_TYPE_NAMES_LOWER) {
@@ -795,12 +849,22 @@ object ContentFilter {
     fun filterLiveRooms(context: Context, rooms: List<LiveRoomItem>): List<LiveRoomItem> {
         val t0 = SystemClock.elapsedRealtime()
         val blockedUpNames = getBlockedUpNames(context)
+        val blockedLiveAnchors = getBlockedLiveAnchors(context)
+        val blockedLiveAreas = getBlockedLiveAreas(context).mapNotNull { name ->
+            name.trim().lowercase().ifEmpty { null }
+        }.toHashSet()
         val minorProtectionEnabled = isMinorProtectionEnabled(context)
         val result = rooms.filter { room ->
             val anchorName = room.uname.trim()
             if (anchorName.isNotEmpty()) {
                 if (BLOCKED_UP_NAMES.any { it.equals(anchorName, ignoreCase = true) }) return@filter false
                 if (blockedUpNames.any { it.equals(anchorName, ignoreCase = true) }) return@filter false
+                if (blockedLiveAnchors.any { it.equals(anchorName, ignoreCase = true) }) return@filter false
+            }
+            // 用户主动屏蔽的分区始终生效，不受青少年模式开关控制
+            if (blockedLiveAreas.isNotEmpty()) {
+                val areaLower = room.areaV2Name.ifEmpty { room.areaName }.trim().lowercase()
+                if (areaLower.isNotEmpty() && areaLower in blockedLiveAreas) return@filter false
             }
             if (!minorProtectionEnabled) return@filter true
             val areaLower = room.areaV2Name.ifEmpty { room.areaName }.trim().lowercase()

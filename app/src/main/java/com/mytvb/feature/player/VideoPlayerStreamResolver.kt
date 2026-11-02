@@ -5,6 +5,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
+import androidx.media3.exoplayer.source.ConcatenatingMediaSource2
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -25,7 +26,13 @@ import kotlin.math.roundToLong
 @OptIn(UnstableApi::class)
 internal class VideoPlayerStreamResolver(
     private val dataSourceFactory: DataSource.Factory,
-    private val urlNormalizer: (String) -> String
+    private val urlNormalizer: (String) -> String,
+    /**
+     * 起播能力预检（与播放选择器同语义的 supportsFormat 判定）：
+     * 判定"本机声明不可解码"的编码会在候选列表中被稳定后置（不剔除），
+     * 避免"选流判可解、播放却开不起来"。默认放行（不影响未接线场景）。
+     */
+    private val isCodecDecodable: (DashVideo) -> Boolean = { true }
 ) {
 
     companion object {
@@ -88,9 +95,7 @@ internal class VideoPlayerStreamResolver(
             .filter { it.id == lockedQualityId }
         if (videosAtQuality.isEmpty()) return null
 
-        val selectedAudio = buildAudioTracks(playInfo)
-            .firstOrNull { it.id == selectedAudioId }
-            ?: buildAudioTracks(playInfo).maxByOrNull { it.bandwidth }
+        val selectedAudio = selectAudioTrack(playInfo, selectedAudioId)
         AppLog.i(TAG, "audio track selected: id=${selectedAudio?.id} name=${AudioQuality.fromId(selectedAudio?.id ?: 0).name} " +
             "mimeType=${selectedAudio?.realMimeType} codecs=${selectedAudio?.codecs} bandwidth=${selectedAudio?.bandwidth} " +
             "requestedId=$selectedAudioId fallback=${selectedAudio?.id != selectedAudioId}")
@@ -115,10 +120,13 @@ internal class VideoPlayerStreamResolver(
         }
 
         val videosByCodec = videosAtQuality.groupBy { VideoCodecEnum.fromId(it.codecId) }
-        val codecOrder = orderCodecs(
-            available = videosByCodec.keys,
-            preferredCodec = preferredCodec,
-            hardwareSupportedCodecs = hardwareSupportedCodecs
+        val codecOrder = reorderUndecodableLast(
+            codecs = orderCodecs(
+                available = videosByCodec.keys,
+                preferredCodec = preferredCodec,
+                hardwareSupportedCodecs = hardwareSupportedCodecs
+            ),
+            videos = videosAtQuality
         )
         val routes = codecOrder.mapNotNull { codec ->
             val selectedVideo = videosByCodec[codec]
@@ -161,6 +169,14 @@ internal class VideoPlayerStreamResolver(
             )
         }
         if (routes.isEmpty()) return null
+        AppLog.i(
+            TAG,
+            "dash route plan: quality=$lockedQualityId preferred=$preferredCodec " +
+                "routes=${routes.joinToString(" > ") {
+                    "${it.codec}(${it.videoRepresentation.width}x${it.videoRepresentation.height} " +
+                        "${it.videoRepresentation.bandwidth / 1000000}Mbps)"
+                }}"
+        )
         return DashRoutePlan(
             qualityId = lockedQualityId,
             selectedAudioId = selectedAudio?.id ?: selectedAudioId,
@@ -221,10 +237,7 @@ internal class VideoPlayerStreamResolver(
         if (options.none { it.qn == initialQualityId && it.codec == resolvedInitialCodec }) return null
 
         // 音轨选择与 resolveDashRoutePlan 保持一致：请求 id 优先，缺省取最高带宽。
-        val selectedAudio = buildAudioTracks(playInfo)
-            .firstOrNull { it.id == selectedAudioId }
-            ?: buildAudioTracks(playInfo).maxByOrNull { it.bandwidth }
-            ?: return null
+        val selectedAudio = selectAudioTrack(playInfo, selectedAudioId) ?: return null
         val audioUrls = CdnLatencyProfile.sortUrlsByLatency(
             buildDistinctUrls(selectedAudio.realBaseUrl, selectedAudio.realBackupUrl)
         )
@@ -275,6 +288,14 @@ internal class VideoPlayerStreamResolver(
             hardwareSupportedCodecs = hardwareSupportedCodecs
         )
         val resolvedCodec = codecs.firstOrNull()
+        // 诊断锚点：设置默认编码"不起作用"类问题的判定入口——三值同看：
+        // 入参 preferredCodec（意图）、codecs（排序结果）、resolvedCodec（实际生效）。
+        // preferredCodec=HEVC 而 resolvedCodec=AV1 即排序层翻转（对照 hardwareSupportedCodecs）。
+        AppLog.i(
+            TAG,
+            "resolveSelections: preferredCodec=$preferredCodec quality=$resolvedQualityId " +
+                "hw=$hardwareSupportedCodecs codecs=$codecs resolved=$resolvedCodec"
+        )
         return SelectionSnapshot(
             qualities = qualities,
             selectedQualityId = resolvedQualityId,
@@ -318,7 +339,7 @@ internal class VideoPlayerStreamResolver(
                             resolution = formatNames[playInfo.quality]?.displayDesc
                                 ?.takeIf { it.isNotBlank() }
                                 ?: VideoQuality.fromId(playInfo.quality).resolution,
-                            bandwidth = currentStream.size,
+                            bandwidth = playInfo.durl.orEmpty().sumOf { it.size },
                             baseUrl = currentStream.url,
                             backupUrls = currentStream.backupUrl
                         )
@@ -327,7 +348,21 @@ internal class VideoPlayerStreamResolver(
                 .orEmpty()
         }
 
-        return streamQualities.sortedWith(
+        // 官方对齐的设备能力过滤：无杜比视界解码器的设备不展示 126 档（官方 app 同款
+        // 行为——本机解不了 DV 元数据，该档只能按普通 HEVC 播且永不点亮，展示只会带来
+        // 「为什么选了杜比视界没效果」的困惑）。电视等有 DV 解码器的设备不受影响。
+        val deviceFiltered = streamQualities.filter { quality ->
+            quality.id != VideoQuality.QUALITY_DOLBY_VISION.id ||
+                VideoCodecSupport.isDolbyVisionSupported()
+        }
+        if (deviceFiltered.size != streamQualities.size) {
+            AppLog.i(
+                TAG,
+                "quality list filtered: dolby vision not decodable on device, " +
+                    "before=${streamQualities.map { it.id }} after=${deviceFiltered.map { it.id }}"
+            )
+        }
+        return deviceFiltered.sortedWith(
             compareBy<VideoQuality> {
                 qualityOrder.indexOf(it.id).takeIf { index -> index >= 0 } ?: Int.MAX_VALUE
             }.thenByDescending { it.id }
@@ -363,11 +398,36 @@ internal class VideoPlayerStreamResolver(
         val availableCodecs = filteredVideos
             .map { VideoCodecEnum.fromId(it.codecId) }
             .distinct()
-        return VideoCodecSupport.orderCandidates(
+        val ordered = VideoCodecSupport.orderCandidates(
             availableCodecs = availableCodecs,
             preferredCodec = preferredCodec,
             hardwareSupportedCodecs = hardwareSupportedCodecs
         )
+        return reorderUndecodableLast(ordered, filteredVideos)
+    }
+
+    /**
+     * 起播能力预检（保守）：判定本机不可解码的编码稳定后置（不剔除——预检查询异常时
+     * 视为可解码，运行时渲染器仍有最终判定与错误回退）。同档多流时按最高带宽取代表流。
+     */
+    private fun reorderUndecodableLast(
+        codecs: List<VideoCodecEnum>,
+        videos: List<DashVideo>
+    ): List<VideoCodecEnum> {
+        if (codecs.size <= 1) return codecs
+        val representativeByCodec = videos
+            .groupBy { VideoCodecEnum.fromId(it.codecId) }
+            .mapValues { (_, streams) -> streams.maxByOrNull { it.bandwidth } }
+        val (decodable, undecodable) = codecs.partition { codec ->
+            val track = representativeByCodec[codec] ?: return@partition true
+            isCodecDecodable(track)
+        }
+        if (undecodable.isEmpty()) return codecs
+        AppLog.i(
+            TAG,
+            "codec capability precheck: undecodable-last applied, decodable=$decodable undecodable=$undecodable"
+        )
+        return decodable + undecodable
     }
 
     fun buildMediaSource(
@@ -390,9 +450,7 @@ internal class VideoPlayerStreamResolver(
                 .maxByOrNull { it.bandwidth }
                 ?: filteredByQuality.maxByOrNull { it.bandwidth }
                 ?: return null
-            val selectedAudio = buildAudioTracks(playInfo)
-                .firstOrNull { it.id == selectedAudioId }
-                ?: buildAudioTracks(playInfo).maxByOrNull { it.bandwidth }
+            val selectedAudio = selectAudioTrack(playInfo, selectedAudioId)
             AppLog.i(TAG, "buildMediaSource audio: id=${selectedAudio?.id} mimeType=${selectedAudio?.realMimeType} " +
                 "codecs=${selectedAudio?.codecs} bandwidth=${selectedAudio?.bandwidth}")
             val videoUrls = CdnLatencyProfile.sortUrlsByLatency(
@@ -423,13 +481,39 @@ internal class VideoPlayerStreamResolver(
             )
         }
 
-        val durl = playInfo.durl?.firstOrNull()?.url ?: return null
-        val progressiveSource = createProgressiveSource(listOf(durl), "video/mp4")
+        // durl 分段流：无 DASH 转码的视频服务端返回多段 durl（单段约 20 分钟），
+        // 必须把全部段拼成单一时间轴，否则长视频只播第一段（50 分钟视频 20:00 即自动结束）。
+        val durlSegments = playInfo.durl.orEmpty().filter { it.url.isNotBlank() }
+        if (durlSegments.isEmpty()) return null
+        val durlMimeType = if (
+            playInfo.from.contains("flv", ignoreCase = true) ||
+            playInfo.format.contains("flv", ignoreCase = true)
+        ) "video/x-flv" else "video/mp4"
+        AppLog.i(
+            TAG,
+            "durl playback: segments=${durlSegments.size} " +
+                "segmentLengthMs=[${durlSegments.joinToString(",") { it.length.toString() }}] " +
+                "sumLengthMs=${durlSegments.sumOf { it.length }} timeLengthMs=${playInfo.timeLength} " +
+                "from=${playInfo.from} format=${playInfo.format}"
+        )
+        val segmentSources = durlSegments.map { segment ->
+            createProgressiveSource(
+                urls = buildDistinctUrls(primaryUrl = segment.url, backupUrls = segment.backupUrl),
+                mimeType = durlMimeType
+            )
+        }
+        val durlMediaSource = if (segmentSources.size == 1) {
+            segmentSources.first().mediaSource
+        } else {
+            segmentSources.fold(ConcatenatingMediaSource2.Builder()) { builder, source ->
+                builder.add(source.mediaSource)
+            }.build()
+        }
         return MediaSourceSelection(
-            mediaSource = progressiveSource.mediaSource,
+            mediaSource = durlMediaSource,
             availableCodecs = emptyList(),
             selectedCodec = null,
-            cdnFailoverStates = progressiveSource.cdnFailoverStates
+            cdnFailoverStates = segmentSources.flatMap { it.cdnFailoverStates }
         )
     }
 
@@ -468,18 +552,19 @@ internal class VideoPlayerStreamResolver(
             return null
         }
 
-        val selectedAudio = buildAudioTracks(playInfo)
-            .firstOrNull { it.id == selectedAudioId }
-            ?: buildAudioTracks(playInfo).maxByOrNull { it.bandwidth }
+        val selectedAudio = selectAudioTrack(playInfo, selectedAudioId)
         val audioUrls = selectedAudio
             ?.let { buildDistinctUrls(it.realBaseUrl, it.realBackupUrl) }
             .orEmpty()
 
         val videosByCodec = videosAtQuality.groupBy { VideoCodecEnum.fromId(it.codecId) }
-        val codecOrder = orderCodecs(
-            available = videosByCodec.keys,
-            preferredCodec = preferredCodec,
-            hardwareSupportedCodecs = hardwareSupportedCodecs
+        val codecOrder = reorderUndecodableLast(
+            codecs = orderCodecs(
+                available = videosByCodec.keys,
+                preferredCodec = preferredCodec,
+                hardwareSupportedCodecs = hardwareSupportedCodecs
+            ),
+            videos = videosAtQuality
         )
         val routes = codecOrder.mapNotNull { codec ->
             val selectedVideo = videosByCodec[codec]
@@ -534,6 +619,30 @@ internal class VideoPlayerStreamResolver(
         }
         return audios.maxByOrNull { it.bandwidth }?.id
             ?: audios.firstOrNull()?.id
+    }
+
+    /**
+     * 音轨选择（DASH/seamless/progressive 各路径共用）：请求 id 优先，缺省取最高带宽。
+     *
+     * 无声档过滤：本机无 AC-3 解码器时杜比全景声轨（30250）解不了，media3 对解不了
+     * 的音频轨跳轨不报错，选了就是「视频正常但无声」（华为真机实测切档后 audio
+     * decoder init 一次都不出现）。这里统一排除，偏好该档的用户回落到剩余最高带宽轨
+     * （Hi-Res/192K AAC）。
+     */
+    private fun selectAudioTrack(playInfo: PlayInfoModel, selectedAudioId: Int?): DashAudio? {
+        val tracks = buildAudioTracks(playInfo)
+        val playableTracks = tracks.filter { track ->
+            track.id != AudioQuality.AUDIO_DOLBY.id || VideoCodecSupport.isDolbyAtmosTrackPlayable()
+        }
+        if (playableTracks.size != tracks.size) {
+            AppLog.i(
+                TAG,
+                "audio track filtered: dolby atmos not decodable on device, " +
+                    "tracks=${tracks.map { it.id }} playable=${playableTracks.map { it.id }}"
+            )
+        }
+        return playableTracks.firstOrNull { it.id == selectedAudioId }
+            ?: playableTracks.maxByOrNull { it.bandwidth }
     }
 
     private fun buildAudioTracks(playInfo: PlayInfoModel): List<DashAudio> {

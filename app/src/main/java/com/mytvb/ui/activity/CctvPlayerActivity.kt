@@ -26,7 +26,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
-import android.widget.Toast
+
+import androidx.activity.OnBackPressedCallback
 import com.mytvb.core.ui.base.ChoiceDialog
 import androidx.lifecycle.lifecycleScope
 import com.mytvb.R
@@ -36,6 +37,8 @@ import com.mytvb.core.ui.base.BaseActivity
 import com.mytvb.core.ui.system.ViewUtils
 import com.mytvb.feature.cctv.CctvChannel
 import com.mytvb.feature.cctv.CctvChannels
+import com.mytvb.feature.cctv.CctvLiveQuality
+import com.mytvb.feature.cctv.CctvLiveQualityHook
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -43,6 +46,7 @@ import kotlin.math.abs
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.koin.android.ext.android.inject
+import com.mytvb.core.ui.base.AppToast
 
 class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
 
@@ -59,11 +63,14 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
     private var playbackTimeoutSession = -1
     private var probeExtends = 0
     private var playbackStartMs = 0L
-    private var preferredQuality = CctvQuality.P1080
-    private var selectedQuality = CctvQuality.P1080
+    private var preferredQuality = CctvLiveQuality.P1080
+    private var selectedQuality = CctvLiveQuality.P1080
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    /** 播放UI隐藏时连按两次 BACK 退出的计时锚点：上一次 BACK 的时间戳，0 表示连击未开始。 */
     private var exitTime = 0L
+    /** 按钮的 OK 已在 DOWN 消费，对应 UP 直接吞掉（防误触 performClick）。 */
+    private var consumeNextOkUp = false
 
     override fun getViewBinding(): ActivityCctvPlayerBinding {
         return ActivityCctvPlayerBinding.inflate(layoutInflater)
@@ -71,6 +78,10 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // BACK 兜底：统一走 dispatcher callback（与普通视频播放器/直播页同构）
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = handleBackKey()
+        })
         currentIndex = CctvChannels.defaultIndex(intent.getIntExtra(EXTRA_CHANNEL_INDEX, 0))
         gestureDetector = GestureDetector(this, PlayerGestureListener())
         binding.playerRoot.requestFocus()
@@ -81,13 +92,19 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
 
     private fun setupController() {
         binding.controller.visibility = View.VISIBLE
+        binding.buttonBack.touchPressFeedback = true
+        binding.buttonBack.setOnClickListener {
+            // 返回按钮 = 单击退出直播（对齐普通视频播放器 button_back → onClose → 退出播放页）；
+            // 遥控 BACK 键另走 handleBackKey 三层优先级（浮层 > 播放UI > 双击退出）
+            finish()
+        }
         binding.buttonRefresh.setOnClickListener {
             playCurrentChannel(showHint = true)
         }
         binding.buttonQuality.setOnClickListener {
             showQualityDialog()
         }
-        // 焦点进入按钮行后取消自动隐藏，避免操作中途控制栏消失
+        // 焦点进入按钮后取消自动隐藏，避免操作中途控制栏消失
         val cancelAutoHide = View.OnFocusChangeListener { _, hasFocus ->
             if (hasFocus) {
                 handler.removeCallbacks(hideControllerRunnable)
@@ -95,6 +112,7 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
         }
         binding.buttonQuality.onFocusChangeListener = cancelAutoHide
         binding.buttonRefresh.onFocusChangeListener = cancelAutoHide
+        binding.buttonBack.onFocusChangeListener = cancelAutoHide
         updateQualityButton()
         scheduleControllerHide()
     }
@@ -254,12 +272,12 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
         val baseUrl = "https://tv.cctv.com/live/${channel.id}/m/"
         AppLog.i(
             TAG,
-            "webLoad ${channel.title} channelId=${channel.id} quality=${selectedQuality.label} br=${selectedQuality.br} baseUrl=$baseUrl scripts=$scriptSource count=${scriptUrls.size}"
+            "webLoad ${channel.title} channelId=${channel.id} quality=${selectedQuality.label} b=${selectedQuality.bRange} baseUrl=$baseUrl scripts=$scriptSource count=${scriptUrls.size}"
         )
         logPlaybackStage(
             session,
             "load_html",
-            "quality=${selectedQuality.label} br=${selectedQuality.br} scripts=$scriptSource count=${scriptUrls.size}"
+            "quality=${selectedQuality.label} b=${selectedQuality.bRange} scripts=$scriptSource count=${scriptUrls.size}"
         )
         binding.webPlayer.loadDataWithBaseURL(baseUrl, html, "text/html", "UTF-8", null)
         schedulePlaybackTimeout(session)
@@ -277,7 +295,7 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
 
     private fun showQualityDialog() {
         showController()
-        val qualities = CctvQuality.values()
+        val qualities = CctvLiveQuality.entries
         val labels = qualities.map { it.label }
         val checkedIndex = qualities.indexOf(preferredQuality).coerceAtLeast(0)
         ChoiceDialog.show(
@@ -301,9 +319,26 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
         playCurrentChannel(showHint = true)
     }
 
+    private fun showChannelDialog() {
+        if (channels.isEmpty()) return
+        // 面板期间控制栏重新计时自动隐藏，避免面板关闭后控制栏常驻
+        showController()
+        val checkedIndex = currentIndex.coerceIn(0, channels.lastIndex)
+        ChoiceDialog.show(
+            context = this,
+            title = getString(R.string.cctv_channel_select),
+            options = channels.map { it.title },
+            selectedIndex = checkedIndex
+        ) { which ->
+            if (which == currentIndex) return@show
+            currentIndex = which
+            playCurrentChannel(showHint = true)
+        }
+    }
+
     private fun showController() {
         binding.controller.visibility = View.VISIBLE
-        binding.textClock.visibility = View.VISIBLE
+        binding.topBar.visibility = View.VISIBLE
         scheduleControllerHide()
     }
 
@@ -318,7 +353,9 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
     private fun hideController() {
         handler.removeCallbacks(hideControllerRunnable)
         binding.controller.visibility = View.GONE
-        binding.textClock.visibility = View.GONE
+        binding.topBar.visibility = View.GONE
+        // 收起播放UI即打断退出连击：避免「关UI」那一下被算作双击退出的第一下
+        exitTime = 0L
         // 收起后焦点回到播放区，避免落在已隐藏的按钮上
         if (!binding.playerRoot.isFocused) {
             binding.playerRoot.requestFocus()
@@ -374,7 +411,7 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
     }
 
     private fun initialPlaybackTimeoutMs(): Long =
-        if (selectedQuality == CctvQuality.P1080) PLAYBACK_TIMEOUT_1080_MS else PLAYBACK_TIMEOUT_MS
+        if (selectedQuality == CctvLiveQuality.P1080) PLAYBACK_TIMEOUT_1080_MS else PLAYBACK_TIMEOUT_MS
 
     private fun probePlaybackBuffer(session: Int) {
         binding.webPlayer.evaluateJavascript(BUFFER_PROBE_SCRIPT) { result ->
@@ -433,8 +470,8 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
             DEFAULT_SCRIPT_URLS
         }
         val scriptSource = if (usingDynamicScripts) "quality-fallback-official" else "quality-fallback"
-        AppLog.w(TAG, "qualityFallback reason=$reason next=${nextQuality.label} br=${nextQuality.br}")
-        logPlaybackStage(session, "quality_fallback", "reason=$reason next=${nextQuality.label} br=${nextQuality.br}")
+        AppLog.w(TAG, "qualityFallback reason=$reason next=${nextQuality.label} b=${nextQuality.bRange}")
+        logPlaybackStage(session, "quality_fallback", "reason=$reason next=${nextQuality.label} b=${nextQuality.bRange}")
         loadChannelHtml(channel, scriptUrls, session, scriptSource)
         return true
     }
@@ -581,21 +618,32 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) {
+            // 按钮的 OK 已在 DOWN 消费（聚焦/激活），吞掉对应 UP，
+            // 防止 UP 落到刚获焦的按钮上触发默认 performClick
+            if (consumeNextOkUp && (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode == KeyEvent.KEYCODE_ENTER)) {
+                consumeNextOkUp = false
+                return true
+            }
             return super.dispatchKeyEvent(event)
         }
         val controllerVisible = binding.controller.visibility == View.VISIBLE
         return when (event.keyCode) {
-            // 上下：控制栏隐藏时切台；呼出后用于离开/进入按钮行（不再切台）
+            // 上下：控制栏隐藏时切台；呼出后在 底部按钮行↔右上返回按钮 间移动
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
                 if (!controllerVisible) {
                     switchChannel(if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) 1 else -1)
                     true
                 } else if (event.keyCode == KeyEvent.KEYCODE_DPAD_UP) {
-                    // 离开按钮行，收起控制栏回到切台模式
-                    hideController()
+                    if (isControllerButtonFocused()) {
+                        // 从底部按钮行上移到右上角返回按钮
+                        binding.buttonBack.requestFocus()
+                    } else {
+                        // 已在返回按钮或无焦点：收起控制栏回到切台模式
+                        hideController()
+                    }
                     true
                 } else {
-                    // 下：进入按钮行（已在内则不重复聚焦）
+                    // 下：进入按钮行（已在内则不重复聚焦；从返回按钮下来同样入行）
                     if (!isControllerButtonFocused()) {
                         binding.buttonQuality.requestFocus()
                     }
@@ -617,10 +665,16 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
                     true
                 }
             }
-            // OK：隐藏时呼出控制栏；呼出后激活当前按钮
+            // OK：隐藏时呼出控制栏；呼出后激活当前按钮（含右上返回）
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                consumeNextOkUp = true
                 if (!controllerVisible) {
                     showController()
+                    true
+                } else if (binding.buttonBack.isFocused) {
+                    if (event.repeatCount == 0) {
+                        binding.buttonBack.performClick()
+                    }
                     true
                 } else if (!isControllerButtonFocused()) {
                     binding.buttonQuality.requestFocus()
@@ -641,6 +695,13 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
                     true // 长按重复不重复触发
                 }
             }
+            // 菜单键：呼出频道选择（对应普通播放器菜单键呼出设置面板）
+            KeyEvent.KEYCODE_MENU -> {
+                if (event.repeatCount == 0) {
+                    showChannelDialog()
+                }
+                true
+            }
             else -> super.dispatchKeyEvent(event)
         }
     }
@@ -648,19 +709,31 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
     private fun isControllerButtonFocused(): Boolean =
         binding.buttonQuality.isFocused || binding.buttonRefresh.isFocused
 
-    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-    override fun onBackPressed() {
-        if (binding.controller.visibility == View.VISIBLE || binding.textError.visibility == View.VISIBLE) {
+    /**
+     * BACK 统一处理，优先级：错误提示直退 > 播放UI收起 > 双击退出。
+     *
+     * 由 [onBackPressedDispatcher] 的 callback 调用（与普通视频播放器/直播页同构）。
+     * 不能 override onBackPressed：Android 13+ 的 BACK 走 OnBackInvoked →
+     * dispatcher → 默认 fallback（静态绑定 Activity.onBackPressed），会绕过 override。
+     */
+    private fun handleBackKey() {
+        // 错误提示展示中：直接退出，不再走连击
+        if (binding.textError.visibility == View.VISIBLE) {
             finish()
             return
         }
+        // 播放UI显示：先收起播放UI（频道菜单/画质弹窗由 Dialog 自身消费 BACK 关闭，不会走到这里）
+        if (binding.controller.visibility == View.VISIBLE) {
+            hideController()
+            return
+        }
+        // 播放UI隐藏：快速连按两次 BACK 才退出
         val now = System.currentTimeMillis()
         if (now - exitTime <= EXIT_INTERVAL_MS) {
             finish()
         } else {
             exitTime = now
-            Toast.makeText(applicationContext, R.string.activity_exit_player_hint, Toast.LENGTH_SHORT).show()
-            showController()
+            AppToast.show(applicationContext, R.string.activity_exit_player_hint)
         }
     }
 
@@ -701,7 +774,8 @@ class CctvPlayerActivity : BaseActivity<ActivityCctvPlayerBinding>() {
                     return@post
                 }
                 handler.removeCallbacks(playbackTimeoutRunnable)
-                logPlaybackStage(playbackSession, "video_playable", state.take(160))
+                // take(400)：src 是 JSON 末尾字段且 URL 较长，截太短会把流地址切掉
+                logPlaybackStage(playbackSession, "video_playable", state.take(400))
                 binding.progressBar.visibility = View.GONE
                 binding.textError.visibility = View.GONE
             }
@@ -768,6 +842,7 @@ $scriptTags
             <body>
               <div id="player"></div>
               <script>
+                ${CctvLiveQualityHook.script(selectedQuality.bRange)}
                 (function() {
                   var channel = '$safeId';
                   function size() {
@@ -820,7 +895,7 @@ $scriptTags
                       t: channel,
                       isAutoPlay: 'true',
                       ruleVisible: 'false',
-                      br: '${selectedQuality.br.escapeJsString()}',
+                      br: '',
                       posterImg: '',
                       isLive4k: 'false',
                       isHttps: 'true',
@@ -832,7 +907,7 @@ $scriptTags
                       jumpToApp: 'false',
                       others: ''
                     };
-                    console.log('mybili cctv createLivePlayer ' + channel + ' ' + s.w + 'x' + s.h);
+                    console.log('mybili cctv createLivePlayer ' + channel + ' ' + s.w + 'x' + s.h + ' target=${selectedQuality.label}');
                     createLivePlayer(playerParas);
                     setInterval(fitAndPlay, 1000);
                     setTimeout(fitAndPlay, 300);
@@ -850,10 +925,6 @@ $scriptTags
 
     private fun String.escapeHtmlAttribute(): String {
         return replace("&", "&amp;").replace("\"", "&quot;")
-    }
-
-    private fun String.escapeJsString(): String {
-        return replace("\\", "\\\\").replace("'", "\\'")
     }
 
     private fun logPlaybackStage(session: Int, stage: String, detail: String = "") {
@@ -991,20 +1062,5 @@ $scriptTags
                 }
             })();
         """.trimIndent()
-    }
-
-    private enum class CctvQuality(
-        val label: String,
-        val br: String
-    ) {
-        P1080("1080P", "1080"),
-        P720("720P", "720"),
-        P540("540P", "540"),
-        P360("360P", "360");
-
-        fun nextLower(): CctvQuality? {
-            val qualities = values()
-            return qualities.getOrNull(qualities.indexOf(this) + 1)
-        }
     }
 }

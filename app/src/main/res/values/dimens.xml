@@ -57,20 +57,26 @@
     <dimen name="px100">100dip</dimen>
     <dimen name="px105">105dip</dimen>
     <dimen name="px106">106dip</dimen>
+    <dimen name="px107">107dip</dimen>
     <dimen name="px113">113dip</dimen>
     <dimen name="px120">120dip</dimen>
+    <dimen name="px127">127dip</dimen>
     <dimen name="px130">130dip</dimen>
     <dimen name="px135">135dip</dimen>
+    <dimen name="px140">140dip</dimen>
     <dimen name="px147">147dip</dimen>
     <dimen name="px150">150dip</dimen>
+    <dimen name="px158">158dip</dimen>
     <dimen name="px169">169dip</dimen>
     <dimen name="px170">170dip</dimen>
     <dimen name="px180">180dip</dimen>
+    <dimen name="px190">190dip</dimen>
     <dimen name="px197">197dip</dimen>
     <dimen name="px200">200dip</dimen>
     <dimen name="px212">212dip</dimen>
     <dimen name="px225">225dip</dimen>
     <dimen name="px250">250dip</dimen>
+    <dimen name="px280">280dip</dimen>
     <dimen name="px288">288dip</dimen>
     <dimen name="px300">300dip</dimen>
     <dimen name="px315">315dip</dimen>
@@ -89,11 +95,21 @@
     <dimen name="px620">620dip</dimen>
     <dimen name="px650">650dip</dimen>
     <dimen name="px675">675dip</dimen>
+    <dimen name="px700">700dip</dimen>
     <dimen name="px740">740dip</dimen>
     <dimen name="px800">800dip</dimen>
     <dimen name="px900">900dip</dimen>
     <dimen name="px935">935dip</dimen>
     <dimen name="px1000">1000dip</dimen>
+    <dimen name="px1100">1100dip</dimen>
     <dimen name="px1200">1200dip</dimen>
     <dimen name="px1400">1400dip</dimen>
+
+    <!-- media3 播放器内置错误提示浮层（exo_error_message，setCustomErrorMessage
+         的载体）默认 14sp/32dp 小字，是全项目唯一游离在 px 池外的 UI——电视远距离
+         勉强可读、手机近距离明显过小。覆盖为 px 池档位，走 UiScale 密度链自动适配 -->
+    <dimen name="exo_error_message_text_size">@dimen/px28</dimen>
+    <dimen name="exo_error_message_height">@dimen/px60</dimen>
+    <dimen name="exo_error_message_text_padding_horizontal">@dimen/px20</dimen>
+    <dimen name="exo_error_message_text_padding_vertical">@dimen/px8</dimen>
 </resources>

@@ -1,5 +1,6 @@
 package com.mytvb.core.ui.base
 
+import android.graphics.Rect
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -280,6 +281,54 @@ abstract class BaseListFragment<MODEL> : BaseFragment<FragmentBaseListBinding>()
     open fun scrollToTop() {
         tvFocusController?.clearAnchorForUserRefresh()
         recyclerView?.scrollToPosition(0)
+    }
+
+    /**
+     * 就近聚焦当前可见内容（tab 栏 DOWN 的落点）：
+     * 列表保持现有滚动位置不动；聚焦优先走焦点锚点（恢复离开时的卡片），否则可见第一项。
+     * 锚点恢复自带按离开时偏移的滚动，可能把目标卡复现成半截——因此在布局完成后
+     * 校验最终聚焦卡片，顶缘仍被裁时轻滚补齐到完整可见。
+     */
+    protected fun focusNearestVisibleListItem(): Boolean {
+        if (!isAdded || view == null) return false
+        val rv = recyclerView ?: return false
+        val lm = rv.layoutManager as? LinearLayoutManager ?: return false
+        val handled = focusPrimaryContent()
+        com.mytvb.core.common.log.AppLog.d("DownFocus", "[base] focusPrimary=$handled")
+        // 锚点恢复的滚动是 pending（会覆盖任何提前的补滚），必须布局完成后校验最终焦点卡：
+        // 顶部被裁 → 列表下移补全；底部被裁 → 列表上移补全。scrollBy 同步滚动，
+        // 不会被后续布局/恢复链覆盖。
+        rv.post {
+            if (!isAdded || view == null) return@post
+            val focused = rv.findFocus()
+            if (focused == null) return@post
+            // 以聚焦视图自身的可见性计算补偿，而不是 containing item：lane 页的
+            // item 是整个 section（标题+全展开网格，常高于视口），按 section 补偿
+            // 会把 section 底缘对齐视口底，顶部的标题（如「我的追番」）被整段
+            // 顶出屏只露底边（v2.1.14 反馈）。嵌套 RV 内的卡片用 offset 换算坐标。
+            val focusRect = Rect()
+            focused.getDrawingRect(focusRect)
+            rv.offsetDescendantRectToMyCoords(focused, focusRect)
+            val padTop = rv.paddingTop
+            val visibleBottom = rv.height - rv.paddingBottom
+            val delta = when {
+                focusRect.top < padTop -> focusRect.top - padTop
+                focusRect.bottom > visibleBottom -> focusRect.bottom - visibleBottom
+                else -> 0
+            }
+            com.mytvb.core.common.log.AppLog.d(
+                "DownFocus",
+                "[base] post focusTop=${focusRect.top} focusBottom=${focusRect.bottom} padTop=$padTop visibleBottom=$visibleBottom delta=$delta"
+            )
+            if (delta != 0) {
+                rv.scrollBy(0, delta)
+                rv.post {
+                    val c2 = rv.findContainingItemView(rv.findFocus() ?: return@post)
+                    com.mytvb.core.common.log.AppLog.d("DownFocus", "[base] verify top=${c2?.top} bottom=${c2?.bottom}")
+                }
+            }
+        }
+        return handled
     }
 
     protected fun isRecyclerIdle(): Boolean {

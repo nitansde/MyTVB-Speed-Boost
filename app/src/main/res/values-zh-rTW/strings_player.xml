@@ -43,8 +43,12 @@
 
     <!-- 播放器：空降助手（跳過片段） -->
     <string name="player_skip_segment_toast_format">已跳過：%1$s</string>
+    <string name="player_mute_segment_toast_format">已靜音：%1$s</string>
     <string name="player_sponsor_category_sponsor">贊助/業配</string>
     <string name="player_sponsor_category_intro">過場/開場動畫</string>
+    <!-- 官方片頭片尾（pgc playurl clip_info_list） -->
+    <string name="official_clip_op">片頭</string>
+    <string name="official_clip_ed">片尾</string>
     <string name="player_sponsor_category_outro">鳴謝/結束畫面</string>
     <string name="player_sponsor_category_self_promo">無償/自我推廣</string>
     <string name="player_sponsor_category_interaction">三連/互動提醒</string>
@@ -95,4 +99,34 @@
     <string name="series_error_timeline_failed">時間軸載入失敗</string>
     <string name="series_error_recommend_failed">推薦載入失敗</string>
     <string name="player_hdr_unsupported_hint">電視或播放裝置可能不支援「%1$s」，若播放異常請切回其他畫質</string>
+    <string name="player_audio_track_silent_hint">裝置不支援「%1$s」解碼，已保持目前音軌</string>
+    <string name="player_quality_switching_hint">正在為您切換到「%1$s」，請稍候…</string>
+    <string name="player_quality_switched_hint">已切換至「%1$s」</string>
+
+    <!-- 同时观看人数 / Online watching count -->
+    <string name="online_watching_format">%1$s人正在看</string>
+
+    <!-- 视频评论 / Video comments -->
+    <string name="player_comment_title">評論</string>
+    <string name="player_comment_title_with_count_format">評論(%1$s)</string>
+    <string name="player_comment_sort_hot">熱門</string>
+    <string name="player_comment_sort_new">最新</string>
+    <string name="player_comment_loading">載入中…</string>
+    <string name="player_comment_empty">暫無評論</string>
+    <string name="player_comment_load_failed">評論載入失敗</string>
+    <string name="player_comment_thread_empty">暫無回覆</string>
+    <string name="player_comment_thread_title">評論詳情</string>
+    <string name="player_comment_thread_section">相關回覆</string>
+    <string name="player_comment_thread_section_format">相關回覆共%1$s條</string>
+    <string name="player_comment_level_accessibility">用戶等級 %1$d</string>
+    <string name="player_comment_level_senior_accessibility">硬核會員，用戶等級 %1$d</string>
+    <string name="player_comment_note_tag">筆記</string>
+    <string name="player_comment_up_liked">UP主覺得很讚</string>
+    <string name="player_comment_top_tag">置頂</string>
+    <string name="player_comment_no_aid">影片資訊未載入</string>
+    <string name="player_comment_expand">展開</string>
+    <string name="player_comment_collapse">收起</string>
+    <string name="player_comment_view_all_replies_format">查看全部 %1$s 條回覆</string>
+    <string name="player_comment_view_all_replies_long_press_format">長按查看全部 %1$s 條回覆</string>
+    <string name="player_comment_note_image_loading">載入圖片中…</string>
 </resources>

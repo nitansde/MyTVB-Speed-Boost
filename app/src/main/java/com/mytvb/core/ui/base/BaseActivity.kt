@@ -1,14 +1,17 @@
 package com.mytvb.core.ui.base
 
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.view.LayoutInflater
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.mytvb.MyBLBLApplication
 import com.mytvb.R
+import com.mytvb.core.common.log.AppLog
 import com.mytvb.core.common.settings.AppSettingsDataStore
 import androidx.viewbinding.ViewBinding
 import org.koin.android.ext.android.inject
@@ -25,7 +28,7 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
     override fun attachBaseContext(newBase: Context) {
         // 首个 Activity 此刻 Koin 尚未启动，refresh 只能发生在 onCreate，
         // 此处先用缓存档位把 density 钉住，保证首个 inflate 就走正确倍率
-        UiScale.apply(newBase.resources)
+        UiScale.apply(newBase.resources, "attach")
         super.attachBaseContext(newBase)
     }
 
@@ -38,11 +41,15 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
             resources.displayMetrics.widthPixels,
             resources.displayMetrics.heightPixels
         )
-        UiScale.apply(resources)
+        UiScale.apply(resources, "onCreate")
         // 自绘卡片等走 applicationContext 的 Resources，recreate 后须同步钉到新档位
-        application.resources?.let { UiScale.apply(it) }
+        application.resources?.let { UiScale.apply(it, "onCreate/appRes") }
         UiCardSize.refresh(appSettings)
         UiTextScaleFactory.install(layoutInflater)
+        // `LayoutInflater.from(this)` 是 ContextThemeWrapper 缓存的那份 inflater
+        // （RecyclerView item、Dialog 布局等走它），与 layoutInflater 是两个实例，
+        // 需单独装密度守卫，避免系统重置密度后这些 inflate 的页面放大
+        UiTextScaleFactory.installDensityGuard(LayoutInflater.from(this))
         applyTheme()
         super.onCreate(savedInstanceState)
         configureWindowChrome()
@@ -64,16 +71,41 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         // 栈下旧 Activity 恢复时按当前档位重钉（设置变更后返回时保持全栈一致）
-        UiScale.apply(resources)
+        UiScale.apply(resources, "onResume")
         if (!initialFullscreenModeDeferred) {
             applyFullscreenMode()
         }
     }
 
+    /**
+     * 声明 configChanges 的 Activity 在系统配置变化（系统栏显隐、方向/窗口尺寸切换）时
+     * 不重建，但系统会用真实显示指标重置 DisplayMetrics，把钉住的 density 抹掉；
+     * 在回调末尾补钉，否则此后新 inflate 的页面（如设置页）会整体放大数倍。
+     */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        UiScale.apply(resources, "config")
+        application.resources?.let { UiScale.apply(it, "config/appRes") }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && !initialFullscreenModeDeferred) {
-            applyFullscreenMode()
+        // scale 探针：decor/根布局若停在过渡动画中间态（scale<1）即"整页变小"的 view 层根因；
+        // 失焦窗口也打——Activity/窗口过渡动画正是在失焦-复焦之间跑的
+        val decor = window.decorView
+        val root = if (this::binding.isInitialized) binding.root else null
+        AppLog.d(
+            "UiScale",
+            "probe[scale] focus=$hasFocus decor=${decor.width}x${decor.height}@${decor.scaleX}/${decor.scaleY}" +
+                (root?.let { " root=${it.width}x${it.height}@${it.scaleX}/${it.scaleY}" } ?: "")
+        )
+        if (hasFocus) {
+            // 窗口重新获得焦点（含系统栏显隐、从播放页返回）后再补一次，缩短密度错误窗口
+            UiScale.probe("winFocus", this)
+            UiScale.apply(resources, "focus")
+            if (!initialFullscreenModeDeferred) {
+                applyFullscreenMode()
+            }
         }
     }
 
@@ -138,6 +170,8 @@ abstract class BaseActivity<VB : ViewBinding> : AppCompatActivity() {
     }
 
     private fun applyFullscreenMode() {
+        // 弹窗跟随宿主全屏开关：用户显式关全屏时，弹窗不强行 hide 系统栏
+        DialogWindowFit.followHostFullscreen = isFullscreenEnabled()
         if (isFullscreenEnabled()) {
             WindowCompat.setDecorFitsSystemWindows(window, false)
             enterImmersiveFullscreen()

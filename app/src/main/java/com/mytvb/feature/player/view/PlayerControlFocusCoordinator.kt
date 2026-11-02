@@ -21,6 +21,7 @@ internal class PlayerControlFocusCoordinator(
     private val buttonChooseEpisode: View,
     private val buttonMore: View,
     private val buttonUpInfo: View,
+    private val buttonComment: View,
     private val buttonSubtitle: View,
     private val buttonRelated: View,
     private val buttonRepeat: View,
@@ -29,6 +30,7 @@ internal class PlayerControlFocusCoordinator(
     private val buttonLine: View,
     private val buttonClose: View,
     private val buttonBack: View,
+    private val buttonPlaySpeed: View,
     private val timeBar: View,
     private val bottomBar: ViewGroup
 ) {
@@ -45,6 +47,7 @@ internal class PlayerControlFocusCoordinator(
         EPISODE,
         MORE,
         OWNER,
+        COMMENT,
         SUBTITLE,
         RELATED,
         REPEAT,
@@ -53,7 +56,8 @@ internal class PlayerControlFocusCoordinator(
         LINE,
         CLOSE,
         BACK,
-        TIME_BAR
+        TIME_BAR,
+        PLAY_SPEED
     }
 
     private var focusRestoreTarget = FocusTarget.PLAY_PAUSE
@@ -207,8 +211,21 @@ internal class PlayerControlFocusCoordinator(
         requestFocusOrFallback(buttonUpInfo)
     }
 
+    fun requestCommentButtonFocus() {
+        requestFocusOrFallback(buttonComment)
+    }
+
     fun requestSubtitleButtonFocus() {
         requestFocusOrFallback(buttonSubtitle)
+    }
+
+    fun requestPlaySpeedButtonFocus() {
+        requestFocusOrFallback(buttonPlaySpeed)
+    }
+
+    /** 倍速按钮被点开时记住它，关闭列表后焦点回到倍速而不是暂停。 */
+    fun rememberPlaySpeedTarget() {
+        focusRestoreTarget = FocusTarget.PLAY_SPEED
     }
 
     fun rememberCurrentFocusTarget() {
@@ -224,6 +241,7 @@ internal class PlayerControlFocusCoordinator(
             buttonChooseEpisode.isFocused -> FocusTarget.EPISODE
             buttonMore.isFocused -> FocusTarget.MORE
             buttonUpInfo.isFocused -> FocusTarget.OWNER
+            buttonComment.isFocused -> FocusTarget.COMMENT
             buttonSubtitle.isFocused -> FocusTarget.SUBTITLE
             buttonRelated.isFocused -> FocusTarget.RELATED
             buttonRepeat.isFocused -> FocusTarget.REPEAT
@@ -232,6 +250,7 @@ internal class PlayerControlFocusCoordinator(
             buttonLine.isFocused -> FocusTarget.LINE
             buttonClose.isFocused -> FocusTarget.CLOSE
             buttonBack.isFocused -> FocusTarget.BACK
+            buttonPlaySpeed.isFocused -> FocusTarget.PLAY_SPEED
             else -> FocusTarget.PLAY_PAUSE
         }
     }
@@ -249,6 +268,7 @@ internal class PlayerControlFocusCoordinator(
             FocusTarget.EPISODE -> requestEpisodeButtonFocus()
             FocusTarget.MORE -> requestMoreButtonFocus()
             FocusTarget.OWNER -> requestOwnerButtonFocus()
+            FocusTarget.COMMENT -> requestCommentButtonFocus()
             FocusTarget.SUBTITLE -> requestSubtitleButtonFocus()
             FocusTarget.RELATED -> requestRelatedButtonFocus()
             FocusTarget.REPEAT -> requestViewOrFallback(buttonRepeat)
@@ -258,6 +278,7 @@ internal class PlayerControlFocusCoordinator(
             FocusTarget.CLOSE -> requestViewOrFallback(buttonClose)
             FocusTarget.BACK -> requestViewOrFallback(buttonBack)
             FocusTarget.TIME_BAR -> requestViewOrFallback(timeBar, requireEnabled = true)
+            FocusTarget.PLAY_SPEED -> requestPlaySpeedButtonFocus()
         }
     }
 
@@ -273,6 +294,7 @@ internal class PlayerControlFocusCoordinator(
             buttonChooseEpisode.isFocused ||
             buttonMore.isFocused ||
             buttonUpInfo.isFocused ||
+            buttonComment.isFocused ||
             buttonSubtitle.isFocused ||
             buttonRelated.isFocused ||
             buttonRepeat.isFocused ||
@@ -280,7 +302,8 @@ internal class PlayerControlFocusCoordinator(
             buttonRefresh.isFocused ||
             buttonLine.isFocused ||
             buttonClose.isFocused ||
-            buttonBack.isFocused
+            buttonBack.isFocused ||
+            buttonPlaySpeed.isFocused
     }
 
     private fun requestFocusOrFallback(target: View) {

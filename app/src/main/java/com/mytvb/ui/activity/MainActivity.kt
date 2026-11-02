@@ -1,15 +1,21 @@
 package com.mytvb.ui.activity
 
+import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.View
 import android.view.ViewTreeObserver
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.tabs.TabLayout
 import androidx.annotation.OptIn
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
 import androidx.fragment.app.Fragment
+import android.view.MotionEvent
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import androidx.fragment.app.FragmentManager
 import androidx.fragment.app.FragmentTransaction
 import androidx.fragment.app.commit
@@ -27,9 +33,14 @@ import com.mytvb.repository.UserRepository
 import com.mytvb.core.ui.base.AppToast
 import com.mytvb.core.ui.base.BaseActivity
 import com.mytvb.core.ui.base.OnBackPressedHandler
+import com.mytvb.core.ui.base.UiScale
 import com.mytvb.model.user.UserDetailInfoModel
+import com.mytvb.model.video.VideoModel
+import com.mytvb.feature.cast.NvaCastController
 import com.mytvb.feature.category.CategoryFragment
 import com.mytvb.feature.cctv.CctvLiveFragment
+import com.mytvb.feature.cctv.vod.CctvVodFragment
+import com.mytvb.feature.detail.VideoDetailFragment
 import com.mytvb.feature.dynamic.DynamicFragment
 import com.mytvb.feature.home.HomeFragment
 import com.mytvb.feature.live.LiveFragment
@@ -44,6 +55,8 @@ import com.mytvb.ui.dialog.UserInfoDialog
 import com.mytvb.feature.player.PlayerInstancePool
 import com.mytvb.feature.player.VideoPlayerFragment
 import com.mytvb.core.common.log.AppLog
+import com.mytvb.core.common.update.ApkUpdater
+import com.mytvb.ui.dialog.UpdateFlowDialog
 import com.mytvb.core.common.net.NetworkRecoveryMonitor
 import com.mytvb.core.ui.navigation.TabBarView
 import com.mytvb.core.common.content.ContentFilter
@@ -64,14 +77,73 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         val viewRef: WeakReference<View>
     )
 
+    /**
+     * 触屏点输入框以外区域收起系统输入法，且这次点击不派发（用户约定：
+     * 键盘弹出时第一次点击专门用于收键盘，不触发任何功能——点热搜不搜索、
+     * 点按钮不执行；键盘收着时点击一切照旧）。必须放在 dispatchTouchEvent：
+     * 挂 OnTouchListener 只能收到落到空白的触摸。点输入框本身不收（继续编辑）。
+     * hide 返回 true=键盘正显示且已收起，此时消费事件；false=键盘未显示，正常派发。
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.action == MotionEvent.ACTION_DOWN) {
+            val focused = currentFocus
+            if (focused is EditText && isImeVisible()) {
+                val location = IntArray(2)
+                focused.getLocationOnScreen(location)
+                val within = ev.rawX >= location[0] && ev.rawX <= location[0] + focused.width &&
+                    ev.rawY >= location[1] && ev.rawY <= location[1] + focused.height
+                if (!within) {
+                    val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.hideSoftInputFromWindow(focused.windowToken, 0)
+                    // hideSoftInputFromWindow 在键盘未显示时也返回 true，不能当显示依据
+                    return true
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun isImeVisible(): Boolean {
+        val frame = android.graphics.Rect()
+        window.decorView.getWindowVisibleDisplayFrame(frame)
+        val height = resources.displayMetrics.heightPixels
+        return height - frame.height() > height * 0.15
+    }
+
     companion object {
         private const val SETTINGS_OVERLAY_TAG = "settings"
         private const val SETTINGS_OVERLAY_EXIT_ANIM_MS = 275L
         private const val CCTV_TAB_INDEX = 4
-        private const val SEARCH_TAB_INDEX = 6
+        private const val CCTV_VOD_TAB_INDEX = 5
+        private const val SEARCH_TAB_INDEX = 7
+        private const val HOME_TAB_INDEX = 0
         private const val STARTUP_TAG = "AppStartup"
         private const val TEEN_REST_DIAG_TAG = "TeenRestDiag"
+        // 播放器等独立 Activity 长按菜单「视频详情」直达：宿主容器不可达时带参拉起主页
+        private const val EXTRA_DETAIL_AID = "extra_detail_aid"
+        private const val EXTRA_DETAIL_BVID = "extra_detail_bvid"
+
+        /**
+         * 从非 MainActivity 宿主（如播放页长按菜单）直达视频详情页：
+         * CLEAR_TOP+singleTop 复用栈底主页并替换掉其上的播放器，
+         * 主页 resume 后消费参数打开详情。无 aid 且无 bvid 时返回 false，
+         * 由调用方走原有兜底。
+         */
+        fun startWithVideoDetail(context: Context, video: VideoModel): Boolean {
+            if (video.aid <= 0L && video.bvid.isBlank()) return false
+            context.startActivity(
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(EXTRA_DETAIL_AID, video.aid)
+                    .putExtra(EXTRA_DETAIL_BVID, video.bvid)
+            )
+            return true
+        }
     }
+
+    // 外部 Activity 直达详情的待消费参数：onNewIntent/冷启动 intent 写入，resume 后消费
+    private var pendingDetailAid: Long = 0L
+    private var pendingDetailBvid: String? = null
 
     /** 青少年模式：休息遮罩倒计时 Handler，每秒刷新剩余时间。 */
     private val teenRestHandler = android.os.Handler(android.os.Looper.getMainLooper())
@@ -86,14 +158,15 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
     }
 
     // tab 顺序固定（与 fragmentFactories 一一对应）：
-    // 0 推荐 / 1 分类 / 2 动态 / 3 直播 / 4 CCTV直播 / 5 我的 / 6 搜索。
-    // 用 lazy factory 让 4 个非首屏 tab 真正点中时再构造，省去 1.1s 的 onCreate 大段时间。
+    // 0 推荐 / 1 分类 / 2 动态 / 3 直播 / 4 CCTV直播 / 5 CCTV影视 / 6 我的 / 7 搜索。
+    // 用 lazy factory 让非首屏 tab 真正点中时再构造，省去 1.1s 的 onCreate 大段时间。
     private val fragmentFactories: List<() -> Fragment> = listOf(
         { HomeFragment.newInstance() },
         { CategoryFragment.newInstance() },
         { DynamicFragment.newInstance() },
         { LiveFragment.newInstance() },
         { CctvLiveFragment.newInstance() },
+        { CctvVodFragment.newInstance() },
         { MeFragment.newInstance() },
         { SearchNewFragment.newInstance() }
     )
@@ -106,6 +179,9 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
     private var currentFragmentIndex = -1
     private var exitTime: Long = 0
     private val exitInterval = 2000L
+
+    /** 进入 CCTV 直播等独立 Activity 前置位；窗口焦点回来后检查焦点是否丢失并兜底恢复。 */
+    private var pendingFocusRestoreAfterExternalReturn = false
     private val focusRestoreAnchors = ArrayDeque<FocusRestoreAnchor>()
     private var lastBackStackEntryCount = 0
     private var pendingFocusRestoreDelayMs = 0L
@@ -142,6 +218,11 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         }
         (application as? MyBLBLApplication)?.ensureSessionRuntimeReady("MainActivity.onCreate/sessionState")
         restoredFromSavedState = savedInstanceState != null
+        // 冷启动直达详情（主页被系统回收后经 CLEAR_TOP 重建的场景）；旋转重建不带旧参数
+        if (savedInstanceState == null) {
+            pendingDetailAid = intent.getLongExtra(EXTRA_DETAIL_AID, 0L)
+            pendingDetailBvid = intent.getStringExtra(EXTRA_DETAIL_BVID)
+        }
         val t0 = SystemClock.elapsedRealtime()
         super.onCreate(savedInstanceState)
         AppLog.i(STARTUP_TAG, "STARTUP super.onCreate elapsed=${SystemClock.elapsedRealtime() - t0}ms")
@@ -200,7 +281,22 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
                 }
             }
         }
+        // 投屏服务在"退出应用"时会被显式关闭（onDestroy），进程仍存活时再次进入
+        // 主界面必须重新拉起，否则第二次打开 App 后手机上搜不到设备。install 内部幂等。
+        runCatching { NvaCastController.install(this) }
+            .onFailure { AppLog.w(STARTUP_TAG, "NVA cast restart failed", it) }
         AppLog.i(STARTUP_TAG, "STARTUP T1c MainActivity.onCreate end elapsed=${SystemClock.elapsedRealtime() - createStartMs}ms totalFromActivityMs=${SystemClock.elapsedRealtime() - activityCreateStartMs}ms")
+    }
+
+    override fun onDestroy() {
+        // 双击返回键退出应用时只会 finish Activity，进程仍留在缓存态。
+        // 投屏服务（SSDP 组播 + 9958 长连接）是纯线程常驻，不会随 Activity 结束而停止，
+        // 于是"退出"之后手机还能继续搜到并投屏。这里在真正的退出路径上显式关闭。
+        if (isFinishing && !isChangingConfigurations) {
+            runCatching { NvaCastController.get()?.shutdown() }
+                .onFailure { AppLog.w(STARTUP_TAG, "NVA cast shutdown failed", it) }
+        }
+        super.onDestroy()
     }
 
     override fun initView() {
@@ -222,6 +318,7 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         applyCategoryEntryVisibility()
         applyLiveEntryVisibility()
         applyCctvLiveEntryVisibility()
+        applyCctvVodEntryVisibility()
         AppLog.i(STARTUP_TAG, "STARTUP MainActivity.initView elapsed=${SystemClock.elapsedRealtime() - t0}ms")
     }
 
@@ -305,7 +402,13 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         AppLog.i(STARTUP_TAG, "STARTUP attachInitialMainTab start index=$index elapsed=${startMs - activityCreateStartMs}ms")
         showFragment(index)
         postTabSelectedEvent(index)
-        AppLog.i(STARTUP_TAG, "STARTUP attachInitialMainTab end index=$index elapsed=${SystemClock.elapsedRealtime() - startMs}ms")
+        // 冷启动侧栏初始焦点落在当前默认 tab 按钮（主页/动态）上：不指定时系统默认
+        // 焦点给布局里第一个可聚焦视图=最顶部的搜索按钮，而搜索是低频入口（用户反馈）
+        binding.myTabView.post {
+            binding.myTabView.focusCurrentTab()
+            AppLog.i(STARTUP_TAG, "STARTUP sidebar initial focus index=$index")
+        }
+        AppLog.i(STARTUP_TAG, "STARTUP attachInitialMainTab end index=$index elapsed=${SystemClock.elapsedRealtime() - activityCreateStartMs}ms")
     }
 
     private fun restoreUiStateAfterRecreation() {
@@ -375,6 +478,15 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         }
     }
 
+    fun applyCctvVodEntryVisibility() {
+        val entry = appSettings.getCachedString("cctv_vod_entry", "关") ?: "关"
+        val show = entry == "开"
+        binding.myTabView.setCctvVodButtonVisible(show)
+        if (!show && currentFragmentIndex == CCTV_VOD_TAB_INDEX) {
+            binding.myTabView.selectTab(0)
+        }
+    }
+
     private fun initFragments() {
         // 不再在这里同步 new 6 个 Fragment，全部走 [getOrCreateFragment] 按需 lazy 构造。
         // savedInstanceState 恢复路径下，FragmentManager 自带 restoredFragment，下面 showFragment
@@ -390,6 +502,7 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         if (index == 1 && !binding.myTabView.isCategoryButtonVisible()) return
         if (index == 3 && !binding.myTabView.isLiveButtonVisible()) return
         if (index == CCTV_TAB_INDEX && !binding.myTabView.isCctvLiveButtonVisible()) return
+        if (index == CCTV_VOD_TAB_INDEX && !binding.myTabView.isCctvVodButtonVisible()) return
         if (currentFragmentIndex == index) return
 
         val fragmentTag = "fragment_$index"
@@ -428,8 +541,10 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
 
     override fun onTabSelected(index: Int) {
         AppLog.d("FocusTrace", "onTabSelected index=$index focusedBefore=${currentFocus?.javaClass?.simpleName}#${currentFocus?.id}")
+        UiScale.probe("mainTab:$index", this)
         // CCTV 直播 tab：直接进 Marmot 播放器，不加载频道列表 Fragment（对标参考 StartActivity→LiveActivity）
         if (index == CCTV_TAB_INDEX) {
+            pendingFocusRestoreAfterExternalReturn = true
             MarmotLiveActivity.start(this)
             // 焦点留在 TV 直播按钮（直播返回后焦点仍在该按钮）
             binding.myTabView.focusCurrentTab()
@@ -447,6 +562,7 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         AppLog.d("FocusTrace", "onTabReselected index=$index focusedBefore=${currentFocus?.javaClass?.simpleName}#${currentFocus?.id}")
         // CCTV 直播 tab 再次点击：重新进入直播（Tab 4 不持有 Fragment，reselect 也要能进直播）
         if (index == CCTV_TAB_INDEX) {
+            pendingFocusRestoreAfterExternalReturn = true
             MarmotLiveActivity.start(this)
             return
         }
@@ -650,7 +766,60 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
                     runCatching { sessionGateway.ensureWbiKeys() }
                 }
             }
+            // 启动自动检查更新：放 refreshAvatar(4s) 之后错峰，不抢启动期网络。
+            // GitHub API 国内可达性一般，3 次重试全在后台协程，拖多久都不影响前台
+            .addTask("autoUpdateCheck", AppStartupScheduler.Phase.DELAYED, delayMs = 6000L) {
+                lifecycleScope.launch { checkUpdateOnStartup() }
+            }
+            // 登录态健康检查：SESSDATA 过期后降级型接口（时间表等）只回 code=0 的
+            // 兜底数据不报 -101，App 侧无从感知；启动后主动调 nav 校验一次（24h 频控），
+            // 确认失效且恢复失败时提示用户重新扫码登录
+            .addTask("sessionHealthCheck", AppStartupScheduler.Phase.DELAYED, delayMs = 9000L) {
+                lifecycleScope.launch { checkSessionHealthOnStartup() }
+            }
             .execute()
+    }
+
+    /**
+     * 启动后主动校验登录态（见 NetworkManager.checkSessionHealth 注释）。
+     * 仅"确认失效且恢复失败"才提示用户；网络异常静默，下次启动再查。
+     */
+    private suspend fun checkSessionHealthOnStartup() {
+        val result = runCatching { NetworkManager.checkSessionHealth() }
+            .getOrElse {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                AppLog.w("MainActivity", "session health check failed: ${it.message}")
+                return
+            }
+        if (result == NetworkManager.SessionHealthResult.EXPIRED_CLEARED) {
+            AppToast.show(this, R.string.session_expired_relogin)
+        }
+    }
+
+    /**
+     * 启动后静默检查更新：有新版本且未被用户「稍后」忽略时自动弹确认弹窗。
+     * 任何失败只记日志不打扰用户；设置页手动检查正在弹窗/下载时直接避让。
+     */
+    private suspend fun checkUpdateOnStartup() {
+        if (UpdateFlowDialog.isBusy) return
+        try {
+            val releaseInfo = ApkUpdater.fetchLatestRelease()
+            if (!ApkUpdater.isRemoteNewer(releaseInfo.versionName)) return
+            if (appSettings.getCachedString(ApkUpdater.KEY_IGNORED_VERSION) == releaseInfo.versionName) return
+            // fetch 期间用户可能已进设置手动检查弹窗，落弹窗前再守一次
+            if (UpdateFlowDialog.isBusy) return
+            UpdateFlowDialog.showConfirmDialog(
+                context = this@MainActivity,
+                releaseInfo = releaseInfo,
+                cancelTextRes = R.string.update_later,
+                onDismissedWithoutDownload = {
+                    appSettings.putStringAsync(ApkUpdater.KEY_IGNORED_VERSION, releaseInfo.versionName)
+                },
+            )
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            AppLog.w("MainActivity", "startup update check failed: ${e.message}")
+        }
     }
 
     fun focusLeftFunctionArea(sourceView: View? = currentFocus): Boolean {
@@ -658,6 +827,14 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
             return false
         }
         return binding.myTabView.focusNearestButtonTo(sourceView)
+    }
+
+    /** BACK 从二级 tab 栏回退的落点：主边栏当前选中的主 tab 按钮（对齐 blbl requestFocusSidebarSelectedNav）。 */
+    fun focusSidebarCurrentTab(): Boolean {
+        if (binding.myTabView.visibility != View.VISIBLE) {
+            return false
+        }
+        return binding.myTabView.focusCurrentTab()
     }
 
     fun showTabBar(show: Boolean) {
@@ -680,6 +857,13 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
 
         mainNavigationViewModel.dispatch(MainNavigationViewModel.Event.BackPressed)
 
+        // 退出前先回主页：遥控只把焦点放到主页按钮（不切页，详情页栈留着）；
+        // 触屏没有焦点可停，直接切到主页。再按一次才是真正退出。
+        if (returnToHomeBeforeExit()) {
+            exitTime = 0L
+            return
+        }
+
         if (System.currentTimeMillis() - exitTime <= exitInterval) {
             finish()
             return
@@ -688,6 +872,29 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         exitTime = System.currentTimeMillis()
         AppToast.show(this, getString(R.string.app_exit))
         schedulePostBackFocusRestore()
+    }
+
+    /**
+     * 退出链的最后一步。侧栏已经停在主页上时返回 false，交给双击退出；
+     * 否则遥控聚焦主页按钮、触屏切到主页，本次返回不算退出。
+     */
+    private fun returnToHomeBeforeExit(): Boolean {
+        if (binding.myTabView.visibility != View.VISIBLE) {
+            return false
+        }
+        if (binding.myTabView.isHomeTabFocused()) {
+            return false
+        }
+        if (binding.myTabView.isInTouchMode) {
+            if (binding.myTabView.isHomeTabSelected()) {
+                return false
+            }
+            // 走 selectTab 而非直接回调 onTabSelected：前者才会更新侧栏 currentSelectedIndex
+            // 与高亮，否则下次返回时 isHomeTabSelected() 读到旧值，退出链永远卡在这一步。
+            binding.myTabView.selectTab(HOME_TAB_INDEX)
+            return true
+        }
+        return binding.myTabView.focusHomeTab()
     }
 
     private fun schedulePostBackFocusRestore() {
@@ -923,6 +1130,10 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
             val focused = currentFocus
             if (focused != null && isInsideRecyclerView(focused)) {
                 mainNavigationViewModel.dispatch(MainNavigationViewModel.Event.MenuPressed)
+            } else if (focused != null && isInsideTabLayout(focused)) {
+                // 焦点停在二级 tab 栏时菜单键同样触发刷新（对齐 blbl：MENU 即刷新键，
+                // 重选 tab 后焦点在 tab 上，不能因此丢刷新入口）
+                mainNavigationViewModel.dispatch(MainNavigationViewModel.Event.MenuPressed)
             }
         }
         return super.onKeyDown(keyCode, event)
@@ -937,9 +1148,47 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         return false
     }
 
+    private fun isInsideTabLayout(view: View): Boolean {
+        var current: View? = view
+        while (current != null) {
+            if (current is TabLayout) return true
+            current = current.parent as? View
+        }
+        return false
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         mainNavigationViewModel.onTabSelected(currentFragmentIndex)
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        pendingDetailAid = intent.getLongExtra(EXTRA_DETAIL_AID, 0L)
+        pendingDetailBvid = intent.getStringExtra(EXTRA_DETAIL_BVID)
+    }
+
+    override fun onResumeFragments() {
+        super.onResumeFragments()
+        consumePendingDetailRoute()
+    }
+
+    /**
+     * 消费外部 Activity（播放页长按菜单「视频详情」）的待处理路由：
+     * fragment manager 就绪后打开详情页；无参数时零开销直接返回。
+     */
+    private fun consumePendingDetailRoute() {
+        val aid = pendingDetailAid
+        val bvid = pendingDetailBvid
+        if (aid <= 0L && bvid.isNullOrBlank()) return
+        pendingDetailAid = 0L
+        pendingDetailBvid = null
+        AppLog.d("VideoRouteNav", "host resume open detail: aid=$aid, bvid=$bvid")
+        val fragment = when {
+            aid > 0L -> VideoDetailFragment.newInstance(aid)
+            else -> VideoDetailFragment.newInstance(bvid ?: return)
+        }
+        openInHostContainer(fragment)
     }
 
     override fun onResume() {
@@ -947,6 +1196,9 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         super.onResume()
         AppLog.i(TEEN_REST_DIAG_TAG, "onResume after super, before refresh")
         refreshTeenRestOverlay()
+        // TV 常年挂机不杀进程时，启动期那次健康检查可能已是几天前的最后一次；
+        // resume 补查一次，24h 频控保证真实请求每天最多一次，并发由 inFlight 守卫合并
+        lifecycleScope.launch { checkSessionHealthOnStartup() }
     }
 
     override fun onPause() {
@@ -959,6 +1211,19 @@ class MainActivity : BaseActivity<ActivityMainBinding>(), TabBarView.OnTabClickL
         super.onWindowFocusChanged(hasFocus)
         AppLog.i(TEEN_REST_DIAG_TAG, "onWindowFocusChanged hasFocus=$hasFocus")
         dumpTeenRestOverlayState("onWindowFocusChanged($hasFocus)")
+        // 从 MarmotLiveActivity 返回后系统自动焦点回落并不可靠（独立 Activity，无任何
+        // 恢复回调可挂），窗口焦点回来后若整棵视图树无焦点视图则兜底拉回侧栏当前 tab 按钮；
+        // 焦点仍有时不动，避免改变播放器等其它返回路径的正常回落行为。
+        if (hasFocus && pendingFocusRestoreAfterExternalReturn) {
+            pendingFocusRestoreAfterExternalReturn = false
+            binding.root.post {
+                val focused = currentFocus
+                AppLog.d("FocusTrace", "restoreFocusAfterExternalReturn focused=${focused?.javaClass?.simpleName}#${focused?.id}")
+                if (focused == null || !focused.isShown) {
+                    focusSidebarCurrentTab()
+                }
+            }
+        }
     }
 
     /** 检查青少年模式休息状态：休息中显示遮罩并启动倒计时，否则确保遮罩隐藏。 */

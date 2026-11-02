@@ -9,6 +9,7 @@ interface OnVideoSettingChangeListener {
     fun onEpisodeClick() {}
     fun onRelatedClick() {}
     fun onUpInfo() {}
+    fun onComments() {}
     fun onRelated() {}
     fun onRepeat() {}
     fun onSubtitle() {}
@@ -16,7 +17,9 @@ interface OnVideoSettingChangeListener {
     fun onNext() {}
     fun onDmEnableChange(enabled: Boolean) {}
     fun onMirrorChange(enabled: Boolean) {}
+    fun onSuperChatSwitch(enabled: Boolean) {}
     fun onChooseEpisode() {}
+    fun onChapterClick() {}
     fun onMore() {}
     fun onVideoInfo() {}
     fun onLiveSettings() {}

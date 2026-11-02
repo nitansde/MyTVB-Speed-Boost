@@ -58,8 +58,14 @@ abstract class VideoFeedFragment : BaseListFragment<VideoModel>(), HomeTabPage, 
         return VideoAdapter(
             onItemClick = ::onVideoClick,
             onTopEdgeUp = ::focusTopTab,
+            onLeftEdge = ::switchToPrevHomeTab,
+            onRightEdge = ::switchToNextHomeTab,
             onItemFocusedWithView = { view, position ->
                 tvFocusController?.onItemFocused(view, position)
+                // 焦点导航下 RV 常不滚动（焦点行下方还有缓冲行，dy=0），onScrolled 里的
+                // checkLoadMore 收不到事件，必须在焦点落定时补查，否则预取失效、
+                // 要等焦点顶死最后一行 TvListFocusController 才触发加载（体感"触底加载慢"）
+                checkLoadMore()
                 scheduleFocusWarmup()
             },
             onItemDpad = { view, keyCode, event ->
@@ -203,7 +209,11 @@ abstract class VideoFeedFragment : BaseListFragment<VideoModel>(), HomeTabPage, 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 mainNavigationViewModel.events.collectLatest { event ->
-                    if (!isResumed || view == null) {
+                    // isResumed 拦不住宿主 HomeFragment 被 hide 的场景：ViewPager2 内
+                    // 当前二级页恒 RESUMED，宿主 hide 不改子页生命周期，用户在动态等
+                    // 其他 tab 按菜单键时后台首页会跟着刷新。view.isShown 沿父链判定
+                    // 真正可见，宿主 INVISIBLE / 离屏页 view 移除都会返回 false。
+                    if (!isResumed || view?.isShown != true) {
                         return@collectLatest
                     }
                     when (event) {
@@ -442,6 +452,9 @@ abstract class VideoFeedFragment : BaseListFragment<VideoModel>(), HomeTabPage, 
         if (isTvListFocusEnabled()) {
             notifyTvListDataChanged(TvDataChangeReason.APPEND)
         }
+        // 落地即续拉：焦点仍贴着列表尾部（或本页去重后追加寥寥几条）时立刻预取下一页，
+        // 消除"按到底→等网络→再按一次"的空窗（与动态页同款修法）
+        checkLoadMore()
         feedViewModel.consumeListChange()
     }
 
@@ -481,7 +494,23 @@ abstract class VideoFeedFragment : BaseListFragment<VideoModel>(), HomeTabPage, 
     }
 
     private fun focusTopTab(): Boolean {
-        return (parentFragment as? HomeFragment)?.focusCurrentTab() == true
+        // UP 顶行落"当前选中的二级 tab"（不切页，对齐 blbl focusSelectedTabIfAvailable）：
+        // 落几何最近的 tab 会让随后的 OK 误切到隔壁页。
+        return (parentFragment as? HomeFragment)?.focusSelectedTabFromContent() == true
+    }
+
+    /** 行首左边缘：切上一个二级 tab；已是首个 tab 时由宿主回退到主边栏（保持原行为）。 */
+    private fun switchToPrevHomeTab(): Boolean {
+        return (parentFragment as? HomeFragment)?.switchAdjacentTabFromContentEdge(-1) == true
+    }
+
+    /** 行尾右边缘：切下一个二级 tab；已是末个 tab 时吞键（保持原行为）。 */
+    private fun switchToNextHomeTab(): Boolean {
+        return (parentFragment as? HomeFragment)?.switchAdjacentTabFromContentEdge(1) == true
+    }
+
+    override fun focusNearestVisibleContent(): Boolean {
+        return focusNearestVisibleListItem()
     }
 
     protected fun isCurrentHomePage(): Boolean {

@@ -92,6 +92,42 @@
                 android:shadowDy="1.3"
                 android:shadowRadius="1.6"
                 app:layout_constraintTop_toBottomOf="@+id/text_title"/>
+            <androidx.appcompat.widget.LinearLayoutCompat
+                android:orientation="horizontal"
+                android:gravity="center_vertical|end"
+                android:id="@+id/view_chapter_entry"
+                android:background="@drawable/cell_background"
+                android:paddingTop="@dimen/px4"
+                android:paddingBottom="@dimen/px4"
+                android:paddingStart="@dimen/px15"
+                android:paddingEnd="@dimen/px15"
+                android:focusable="true"
+                android:clickable="true"
+                android:nextFocusDown="@id/exo_progress"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/px5"
+                android:visibility="gone">
+                <androidx.appcompat.widget.AppCompatTextView
+                    android:textSize="@dimen/px26"
+                    android:textColor="#CCFFFFFF"
+                    android:ellipsize="end"
+                    android:id="@+id/text_chapter_name"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:gravity="end"
+                    android:maxLines="1"
+                    android:shadowColor="@color/black"
+                    android:shadowDx="1.5"
+                    android:shadowDy="1.3"
+                    android:shadowRadius="1.6"/>
+                <androidx.appcompat.widget.AppCompatImageView
+                    android:layout_width="@dimen/px24"
+                    android:layout_height="@dimen/px24"
+                    android:layout_marginStart="@dimen/px8"
+                    android:src="@drawable/ic_arrow_right"/>
+            </androidx.appcompat.widget.LinearLayoutCompat>
         </androidx.appcompat.widget.LinearLayoutCompat>
         <com.mytvb.feature.player.view.DefaultTimeBar
             android:id="@+id/exo_progress"
@@ -100,11 +136,14 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="@dimen/px5"
             app:layout_constraintTop_toBottomOf="@+id/view_title"
-            app:scrubber_dragged_size="23dp"
-            app:scrubber_focus_peak_size="30dp"
-            app:scrubber_enabled_size="16dp"
+            app:scrubber_dragged_size="46dp"
+            app:scrubber_focus_peak_size="54dp"
+            app:scrubber_enabled_size="34dp"
+            app:touch_target_height="60dp"
+            app:bar_height="@dimen/px6"
             app:scrubber_drawable="@drawable/ic_progress_head"
-            app:played_color="#FF0088BB"/>
+            app:played_color="#E6FB7299"
+            app:unplayed_color="#40FFFFFF"/>
         <FrameLayout
             android:id="@+id/view_bottom_controller"
             android:layout_width="match_parent"
@@ -132,6 +171,28 @@
                     android:contentDescription="@string/play_pause">
                     <requestFocus/>
                 </com.mytvb.feature.player.view.PlayerControlButton>
+                <com.mytvb.feature.player.view.PlayerControlButton
+                    android:id="@+id/button_comment"
+                    android:background="@drawable/cell_background"
+                    android:padding="@dimen/px29"
+                    android:focusable="true"
+                    android:clickable="true"
+                    android:nextFocusUp="@id/exo_progress"
+                    android:layout_width="@dimen/px113"
+                    android:layout_height="@dimen/px113"
+                    android:src="@drawable/ic_comment"
+                    android:contentDescription="@string/player_comment_title"/>
+                <com.mytvb.feature.player.view.PlayerControlButton
+                    android:id="@+id/button_more"
+                    android:background="@drawable/cell_background"
+                    android:padding="@dimen/px23"
+                    android:focusable="true"
+                    android:clickable="true"
+                    android:nextFocusUp="@id/exo_progress"
+                    android:layout_width="@dimen/px113"
+                    android:layout_height="@dimen/px113"
+                    android:src="@drawable/ic_more"
+                    android:contentDescription="@string/more"/>
                 <com.mytvb.feature.player.view.PlayerControlButton
                     android:id="@+id/button_refresh"
                     android:background="@drawable/cell_background"
@@ -201,6 +262,18 @@
                     android:src="@drawable/ic_dm_enable"
                     android:contentDescription="@string/dm_switch"/>
                 <com.mytvb.feature.player.view.PlayerControlButton
+                    android:id="@+id/button_sc_switch"
+                    android:background="@drawable/cell_background"
+                    android:padding="@dimen/px18"
+                    android:focusable="true"
+                    android:visibility="gone"
+                    android:clickable="true"
+                    android:nextFocusUp="@id/exo_progress"
+                    android:layout_width="@dimen/px113"
+                    android:layout_height="@dimen/px113"
+                    android:src="@drawable/ic_sc_enable"
+                    android:contentDescription="@string/sc_switch"/>
+                <com.mytvb.feature.player.view.PlayerControlButton
                     android:id="@+id/button_mirror"
                     android:background="@drawable/cell_background"
                     android:padding="@dimen/px18"
@@ -215,7 +288,7 @@
                 <com.mytvb.feature.player.view.PlayerControlButton
                     android:id="@+id/button_play_speed"
                     android:background="@drawable/cell_background"
-                    android:padding="@dimen/px18"
+                    android:padding="@dimen/px30"
                     android:focusable="true"
                     android:visibility="gone"
                     android:clickable="true"
@@ -246,17 +319,6 @@
                     android:layout_height="@dimen/px113"
                     android:src="@drawable/ic_list"
                     android:contentDescription="@string/choose_episode"/>
-                <com.mytvb.feature.player.view.PlayerControlButton
-                    android:id="@+id/button_more"
-                    android:background="@drawable/cell_background"
-                    android:padding="@dimen/px23"
-                    android:focusable="true"
-                    android:clickable="true"
-                    android:nextFocusUp="@id/exo_progress"
-                    android:layout_width="@dimen/px113"
-                    android:layout_height="@dimen/px113"
-                    android:src="@drawable/ic_more"
-                    android:contentDescription="@string/more"/>
                 <com.mytvb.feature.player.view.PlayerControlButton
                     android:id="@+id/button_up_info"
                     android:background="@drawable/cell_background"

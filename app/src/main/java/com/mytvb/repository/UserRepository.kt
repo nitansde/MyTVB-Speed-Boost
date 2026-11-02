@@ -1,5 +1,7 @@
 package com.mytvb.repository
 
+import com.google.gson.reflect.TypeToken
+import com.mytvb.core.common.json.GsonHolder
 import com.mytvb.model.BaseResponse
 import com.mytvb.model.user.UserStatModel
 import com.mytvb.model.user.UserSpaceInfo
@@ -7,9 +9,12 @@ import com.mytvb.model.user.UserDetailInfoModel
 import com.mytvb.model.user.CheckRelationModel
 import com.mytvb.model.user.GetFollowUserWrapper
 import com.mytvb.model.video.HistoryListResponse
+import com.mytvb.model.video.HistoryVideoModel
 import com.mytvb.model.video.LaterWatchWrapper
 import com.mytvb.model.video.UserDynamicResponse
 import com.mytvb.model.video.AllDynamicResponse
+import com.mytvb.model.series.SeasonArchivesResponse
+import com.mytvb.model.series.SeasonsSeriesListResponse
 import com.mytvb.network.WbiGenerator
 import com.mytvb.network.api.ApiService
 import com.mytvb.network.security.NetworkSecurityGateway
@@ -63,7 +68,9 @@ class UserRepository(
     )
 
     suspend fun getUserDetailInfo(): BaseResponse<UserDetailInfoModel> {
+        val requestSession = com.mytvb.network.session.RequestSessionScope.capture()
         return apiService.getUserDetailInfo().also { response ->
+            com.mytvb.network.session.RequestSessionScope.requireCurrent(requestSession)
             sessionGateway.syncUserSession(response, source = "getUserDetailInfo")
         }
     }
@@ -104,18 +111,53 @@ class UserRepository(
         return sessionGateway.isLoggedIn()
     }
     
-    suspend fun getHistory(viewAt: Long, pageSize: Int): Result<BaseResponse<HistoryListResponse>> =
+    suspend fun getHistory(
+        viewAt: Long,
+        pageSize: Int,
+        max: Long = 0,
+        business: String = ""
+    ): Result<BaseResponse<HistoryListResponse>> =
         runCatching {
             sessionGateway.executeWithRiskControlRetry(
                 key = "history",
                 source = "getHistory"
             ) {
                 sessionGateway.syncAuthState(
-                    apiService.getHistory(viewAt, pageSize),
+                    // 游标是 max+business+view_at 三元组（官方文档"类似链表 next 指针"）：
+                    // 只传 view_at 时同一秒的相邻条目无法定位边界，跨页会丢/重条目。
+                    apiService.getHistory(viewAt, max, business, pageSize),
                     source = "getHistory"
                 )
             }
         }
+
+    /**
+     * 历史页「继续观看」推荐。该接口 data 结构官方文档未收录（仅有 null 样本），
+     * 防御式解析：data 非空时取其第一个对象数组成员按历史条目模型反序列化，
+     * 只保留有 bvid 且有进度（看过一部分）的条目；解析不出则返回 null，调用方隐藏入口。
+     */
+    suspend fun getHistoryContinuation(): List<HistoryVideoModel>? =
+        runCatching {
+            val response = sessionGateway.syncAuthState(
+                apiService.getHistoryContinuation(),
+                source = "getHistoryContinuation"
+            )
+            if (!response.isSuccess) return@runCatching null
+            val data = response.data ?: return@runCatching null
+            val array = data.entrySet()
+                .asSequence()
+                .mapNotNull { it.value.asJsonArrayOrNull() }
+                .firstOrNull { it.size() > 0 }
+                ?: return@runCatching null
+            val items = GsonHolder.DEFAULT.fromJson(
+                array,
+                TypeToken.getParameterized(List::class.java, HistoryVideoModel::class.java).type
+            ) as List<HistoryVideoModel>
+            items.filter { it.bvid.isNotBlank() && it.progress > 0L }.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+
+    private fun com.google.gson.JsonElement.asJsonArrayOrNull(): com.google.gson.JsonArray? =
+        if (isJsonArray) asJsonArray else null
 
     /**
      * 立刻返回稍后观看的主接口数据。番剧弹幕数补全异步进行，完成后通过
@@ -216,7 +258,8 @@ class UserRepository(
     suspend fun getUserDynamic(
         mid: Long,
         page: Int,
-        pageSize: Int = 20
+        pageSize: Int = 20,
+        order: String = "pubdate"
     ): Result<BaseResponse<UserDynamicResponse>> =
         runCatching {
             if (isLoggedIn()) {
@@ -224,7 +267,7 @@ class UserRepository(
                     "mid" to mid.toString(),
                     "pn" to page.toString(),
                     "ps" to pageSize.toString(),
-                    "order" to "pubdate",
+                    "order" to order,
                     "platform" to "web",
                     "web_location" to "333.1387",
                     "order_avoided" to "true",
@@ -237,7 +280,7 @@ class UserRepository(
                     )
                 }
             } else {
-                apiService.getUserDynamic(mid, page, pageSize)
+                apiService.getUserDynamic(mid, page, pageSize, order)
             }
         }
 
@@ -252,9 +295,62 @@ class UserRepository(
             )
         }
 
-    suspend fun refreshCurrentUserInfo(): Result<UserDetailInfoModel> =
+    suspend fun getSeasonsSeriesList(
+        mid: Long,
+        pageNum: Int = 1,
+        // 实测该接口 page_size 上限 20，>20 返回 -400（网页版用 10/20）
+        pageSize: Int = 20
+    ): Result<BaseResponse<SeasonsSeriesListResponse>> =
         runCatching {
+            // 网页版新版接口（home/seasons_series）无需 WBI 签名；老 seasons_series_list 已实测 -400。
+            // Referer 必须是空间页，HeaderInterceptor 对 web-space 路径统一处理。
+            sessionGateway.syncAuthState(
+                apiService.getSeasonsSeriesList(
+                    mapOf(
+                        "mid" to mid.toString(),
+                        "page_num" to pageNum.toString(),
+                        "page_size" to pageSize.toString(),
+                        "web_location" to "333.1387"
+                    )
+                ),
+                source = "getSeasonsSeriesList"
+            )
+        }
+
+    suspend fun getSeriesArchives(
+        mid: Long,
+        seriesId: Long,
+        page: Int,
+        pageSize: Int = 20,
+        sortDesc: Boolean = true
+    ): Result<BaseResponse<UserDynamicResponse>> =
+        runCatching {
+            sessionGateway.syncAuthState(
+                apiService.getSeriesArchives(mid, seriesId, page, pageSize, if (sortDesc) "desc" else "asc"),
+                source = "getSeriesArchives"
+            )
+        }
+
+    suspend fun getSeasonArchives(
+        mid: Long,
+        seasonId: Long,
+        page: Int,
+        pageSize: Int = 20,
+        sortDesc: Boolean = true
+    ): Result<BaseResponse<SeasonArchivesResponse>> =
+        runCatching {
+            sessionGateway.syncAuthState(
+                // sort_reverse 语义：true=倒序（最新在前），false=正序（最老在前，合集默认从第1集开始）
+                apiService.getSeasonArchives(mid, seasonId, page = page, pageSize = pageSize, sortReverse = sortDesc),
+                source = "getSeasonArchives"
+            )
+        }
+
+    suspend fun refreshCurrentUserInfo(): Result<UserDetailInfoModel> =
+        com.mytvb.core.common.coroutine.catchingRequest {
+            val requestSession = com.mytvb.network.session.RequestSessionScope.capture()
             val response = apiService.getUserDetailInfo()
+            com.mytvb.network.session.RequestSessionScope.requireCurrent(requestSession)
             val info = sessionGateway.syncUserSession(
                 response,
                 source = "refreshCurrentUserInfo"

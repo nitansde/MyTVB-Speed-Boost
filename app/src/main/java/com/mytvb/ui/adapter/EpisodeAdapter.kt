@@ -2,30 +2,44 @@ package com.mytvb.ui.adapter
 
 import android.graphics.Color
 import android.graphics.Outline
+import android.graphics.drawable.Drawable
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.style.ImageSpan
+import android.view.KeyEvent
 import android.view.ViewOutlineProvider
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.appcompat.content.res.AppCompatResources
+import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.mytvb.R
+import com.mytvb.core.ui.focus.tv.TvFocusableAdapter
 import com.mytvb.databinding.CellEpisodeBinding
 import com.mytvb.model.episode.EpisodeModel
 import com.mytvb.core.ui.image.ImageLoader
 import com.mytvb.core.ui.system.ScreenUtils
+import pl.droidsonroids.gif.GifDrawable
 
 class EpisodeAdapter(
     private val onEpisodeClick: (EpisodeModel) -> Unit,
     private val onEpisodeFocused: (() -> Unit)? = null,
     private val nextFocusUpId: Int? = null,
     private val rememberFocusedItem: Boolean = true,
-    private val onVerticalKey: ((View, Int) -> Boolean)? = null
-) : ListAdapter<EpisodeModel, EpisodeAdapter.EpisodeViewHolder>(DIFF_CALLBACK) {
+    private val onVerticalKey: ((View, Int) -> Boolean)? = null,
+    onItemFocusedWithView: ((View, Int) -> Unit)? = null,
+    private val onItemDpad: ((View, Int, KeyEvent) -> Boolean)? = null
+) : ListAdapter<EpisodeModel, EpisodeAdapter.EpisodeViewHolder>(DIFF_CALLBACK), TvFocusableAdapter {
 
     private var focusedPosition = RecyclerView.NO_POSITION
+    private val itemFocusedWithView = onItemFocusedWithView
+
+    /** 上次看到的那集：标题高亮 + 播放动图（与 UGC 详情页合集列表显示逻辑统一） */
+    var currentEpId: Long = 0L
 
     companion object {
         private val DIFF_CALLBACK = object : DiffUtil.ItemCallback<EpisodeModel>() {
@@ -56,9 +70,11 @@ class EpisodeAdapter(
             if (rememberFocusedItem) {
                 focusedPosition = recyclerPositionOf(view)
             }
+            itemFocusedWithView?.invoke(view, recyclerPositionOf(view))
             onEpisodeFocused?.invoke()
             },
-            onVerticalKey = onVerticalKey
+            onVerticalKey = onVerticalKey,
+            onItemDpad = onItemDpad
         ).also { holder ->
             holder.nextFocusUpId = nextFocusUpId
         }
@@ -69,6 +85,20 @@ class EpisodeAdapter(
             .takeIf { it != RecyclerView.NO_POSITION && it < (list?.size ?: 0) }
             ?: RecyclerView.NO_POSITION
         super.submitList(list)
+    }
+
+    override fun focusableItemCount(): Int = itemCount
+
+    override fun stableKeyAt(position: Int): String? {
+        return "ep:${currentList.getOrNull(position)?.id ?: 0L}"
+    }
+
+    override fun findPositionByStableKey(key: String): Int {
+        if (!key.startsWith("ep:")) return RecyclerView.NO_POSITION
+        val id = key.removePrefix("ep:").toLongOrNull() ?: return RecyclerView.NO_POSITION
+        return currentList.indexOfFirst { it.id == id }
+            .takeIf { it >= 0 }
+            ?: RecyclerView.NO_POSITION
     }
 
     fun reverse() {
@@ -88,7 +118,8 @@ class EpisodeAdapter(
     }
 
     override fun onBindViewHolder(holder: EpisodeViewHolder, position: Int) {
-        holder.bind(getItem(position), onEpisodeClick)
+        val episode = getItem(position)
+        holder.bind(episode, onEpisodeClick, episode.id == currentEpId)
     }
 
     private fun recyclerPositionOf(view: View): Int {
@@ -98,10 +129,25 @@ class EpisodeAdapter(
     class EpisodeViewHolder(
         private val binding: CellEpisodeBinding,
         private val onFocused: (View) -> Unit,
-        private val onVerticalKey: ((View, Int) -> Boolean)?
+        private val onVerticalKey: ((View, Int) -> Boolean)?,
+        private val onItemDpad: ((View, Int, KeyEvent) -> Boolean)? = null
     ) : RecyclerView.ViewHolder(binding.root) {
 
         var nextFocusUpId: Int? = null
+
+        // 布局默认文字色（含 state），退出"当前集"态时还原
+        private val defaultTitleColors = binding.textTitle.textColors
+        private val defaultPositionColors = binding.textPosition.textColors
+        private var playingDrawable: GifDrawable? = null
+        private val playingAnimCallback = object : Drawable.Callback {
+            override fun invalidateDrawable(d: Drawable) {
+                // GIF 每推进一帧回调这里，驱动 TextView 重绘下一帧
+                binding.textTitle.invalidate()
+            }
+
+            override fun scheduleDrawable(d: Drawable, what: Runnable, t: Long) {}
+            override fun unscheduleDrawable(d: Drawable, what: Runnable) {}
+        }
 
         init {
             val coverRadiusPx = binding.imageView.resources.getDimension(R.dimen.px15)
@@ -111,11 +157,19 @@ class EpisodeAdapter(
                     outline.setRoundRect(0, 0, view.width, view.height, coverRadiusPx)
                 }
             }
+            binding.root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {}
+
+                override fun onViewDetachedFromWindow(v: View) {
+                    // 离屏停掉播放动图，释放解码开销
+                    playingDrawable?.stop()
+                }
+            })
         }
 
         fun requestFocus(): Boolean = binding.clickView.requestFocus()
 
-        fun bind(episode: EpisodeModel, onClick: (EpisodeModel) -> Unit) {
+        fun bind(episode: EpisodeModel, onClick: (EpisodeModel) -> Unit, isCurrent: Boolean) {
             applyDetailCardWidth(binding.clickView)
             binding.clickView.nextFocusUpId = nextFocusUpId ?: View.NO_ID
             binding.clickView.setOnKeyListener { view, keyCode, event ->
@@ -123,6 +177,11 @@ class EpisodeAdapter(
                     return@setOnKeyListener false
                 }
                 when (keyCode) {
+                    // 左右交给 TvListFocusController：按 position 步进，不受平滑滚动动画影响
+                    android.view.KeyEvent.KEYCODE_DPAD_LEFT,
+                    android.view.KeyEvent.KEYCODE_DPAD_RIGHT ->
+                        onItemDpad?.invoke(view, keyCode, event) == true
+
                     android.view.KeyEvent.KEYCODE_DPAD_UP,
                     android.view.KeyEvent.KEYCODE_DPAD_DOWN -> onVerticalKey?.invoke(view, keyCode) == true
                     else -> false
@@ -133,14 +192,7 @@ class EpisodeAdapter(
                 binding.root.context.getString(R.string.choose_episode)
             }
 
-            val longTitle = episode.longTitle.trim()
-            if (longTitle.isBlank()) {
-                binding.textTitle.visibility = View.GONE
-                binding.textTitle.text = ""
-            } else {
-                binding.textTitle.visibility = View.VISIBLE
-                binding.textTitle.text = longTitle
-            }
+            bindTitle(episode, isCurrent)
 
             val badgeText = episode.badgeInfo?.text?.takeIf { it.isNotBlank() } ?: episode.badge
             if (badgeText.isBlank()) {
@@ -159,6 +211,60 @@ class EpisodeAdapter(
                     onFocused(view)
                 }
             }
+        }
+
+        private fun bindTitle(episode: EpisodeModel, isCurrent: Boolean) {
+            val longTitle = episode.longTitle.trim()
+            if (!isCurrent) {
+                playingDrawable?.stop()
+                binding.textTitle.setTextColor(defaultTitleColors)
+                binding.textPosition.setTextColor(defaultPositionColors)
+                if (longTitle.isBlank()) {
+                    binding.textTitle.visibility = View.GONE
+                    binding.textTitle.text = ""
+                } else {
+                    binding.textTitle.visibility = View.VISIBLE
+                    binding.textTitle.text = longTitle
+                }
+                return
+            }
+            val accentColor = ContextCompat.getColor(binding.root.context, R.color.colorAccent)
+            binding.textTitle.setTextColor(accentColor)
+            binding.textPosition.setTextColor(accentColor)
+            if (longTitle.isBlank()) {
+                binding.textTitle.visibility = View.GONE
+                binding.textTitle.text = ""
+                return
+            }
+            binding.textTitle.visibility = View.VISIBLE
+            val drawable = ensurePlayingDrawable()
+            if (drawable != null) {
+                val iconSize = binding.root.resources.getDimensionPixelSize(R.dimen.px26)
+                drawable.setBounds(0, 0, iconSize, iconSize)
+                drawable.stop()
+                drawable.start()
+                // 首字符占位画动图，第二个空格做图标与文字的间距
+                val spannable = SpannableStringBuilder("  ")
+                spannable.setSpan(
+                    ImageSpan(drawable, ImageSpan.ALIGN_CENTER),
+                    0, 1, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                spannable.append(longTitle)
+                binding.textTitle.text = spannable
+            } else {
+                // GIF 解码失败退化成纯高亮文字
+                binding.textTitle.text = longTitle
+            }
+        }
+
+        private fun ensurePlayingDrawable(): GifDrawable? {
+            playingDrawable?.let { return it }
+            val drawable = runCatching {
+                GifDrawable(binding.root.resources, R.drawable.playing)
+            }.getOrNull() ?: return null
+            drawable.callback = playingAnimCallback
+            playingDrawable = drawable
+            return drawable
         }
 
         private fun applyBadgeBackground(colorString: String?) {

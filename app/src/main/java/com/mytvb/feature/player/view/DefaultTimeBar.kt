@@ -6,6 +6,8 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Point
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.drawable.Drawable
 import android.os.Bundle
@@ -22,6 +24,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.TimeBar
 import com.mytvb.R
 import com.mytvb.feature.player.sponsor.SponsorSegment
+import com.mytvb.feature.player.viewpoint.NormalizedViewPointSegment
 import java.util.Formatter
 import java.util.Locale
 import java.util.Collections
@@ -37,6 +40,8 @@ class DefaultTimeBar @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr), TimeBar {
 
     companion object {
+        /** 章节段间间隙：物理 px，与收起态 ChapterSegmentBarView.GAP_PX 一致。 */
+        private const val VIEW_POINT_GAP_PX = 4f
     }
 
     private val listeners = CopyOnWriteArraySet<TimeBar.OnScrubListener>()
@@ -61,6 +66,13 @@ class DefaultTimeBar @JvmOverloads constructor(
     private val sponsorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var sponsorSegments: List<SponsorSegment> = emptyList()
     private var sponsorDurationMs: Long = 0L
+    // 章节间隙用 CLEAR 擦回透明（进度条底是渐变遮罩非纯色，不能用固定色盖），
+    // 透出的就是遮罩/画面，与收起态"没画就是间隙"观感一致
+    private val viewPointGapPaint = Paint().apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    }
+    private var viewPointSegments: List<NormalizedViewPointSegment> = emptyList()
+    private var viewPointDurationMs: Long = 0L
 
     private val scrubberDrawable: Drawable?
     private val scrubberPadding: Int
@@ -154,11 +166,10 @@ class DefaultTimeBar @JvmOverloads constructor(
             playedAdMarkerPaint.color = 0x33FFFFFF
         }
 
-        scrubberPadding = if (scrubberDrawable != null) {
-            (scrubberDrawable.intrinsicWidth + 1) / 2
-        } else {
+        scrubberPadding = max(
+            if (scrubberDrawable != null) (scrubberDrawable.intrinsicWidth + 1) / 2 else 0,
             (max(scrubberDisabledSize, max(scrubberEnabledSize, max(scrubberDraggedSize, scrubberFocusPeakSize))) + 1) / 2
-        }
+        )
 
         isFocusable = true
         if (importantForAccessibility == IMPORTANT_FOR_ACCESSIBILITY_AUTO) {
@@ -296,10 +307,16 @@ class DefaultTimeBar @JvmOverloads constructor(
             }
         }
 
-        drawnUnplayed.set(barLeft, barTop, barRight, barBottom)
-        drawnPosition.set(barLeft, barTop, barLeft, barBottom)
-        drawnBuffered.set(barLeft, barTop, barLeft, barBottom)
-        drawnScrubber.set(barLeft, barTop, barLeft, barBottom)
+        // 焦点态轨道上下各加宽（TV 焦点提示；对称扩展，播放头中心不变）。
+        // 1dp 观感不足，用户要求再加粗 → 2dp
+        val focusBarExpand = if (isFocused) dpToPx(2) else 0
+        val drawnBarTop = barTop - focusBarExpand
+        val drawnBarBottom = barBottom + focusBarExpand
+
+        drawnUnplayed.set(barLeft, drawnBarTop, barRight, drawnBarBottom)
+        drawnPosition.set(barLeft, drawnBarTop, barLeft, drawnBarBottom)
+        drawnBuffered.set(barLeft, drawnBarTop, barLeft, drawnBarBottom)
+        drawnScrubber.set(barLeft, drawnBarTop, barLeft, drawnBarBottom)
 
         if (duration > 0) {
             val playedProgress = position.toFloat() / duration
@@ -318,8 +335,8 @@ class DefaultTimeBar @JvmOverloads constructor(
             val bufferedLeft = max(drawnPosition.right, drawnUnplayed.left)
             if (drawnBuffered.right > bufferedLeft) {
                 canvas.drawRect(
-                    bufferedLeft.toFloat(), barTop.toFloat(),
-                    drawnBuffered.right.toFloat(), barBottom.toFloat(),
+                    bufferedLeft.toFloat(), drawnBarTop.toFloat(),
+                    drawnBuffered.right.toFloat(), drawnBarBottom.toFloat(),
                     bufferedPaint
                 )
             }
@@ -337,7 +354,22 @@ class DefaultTimeBar @JvmOverloads constructor(
                 val left = barLeft + (barWidth * startRatio)
                 val right = barLeft + (barWidth * endRatio)
                 sponsorPaint.color = (segment.categoryColor() and 0x00FFFFFFL).toInt() or 0x99000000.toInt()
-                canvas.drawRect(left, barTop.toFloat(), right, barBottom.toFloat(), sponsorPaint)
+                canvas.drawRect(left, drawnBarTop.toFloat(), right, drawnBarBottom.toFloat(), sponsorPaint)
+            }
+        }
+
+        // 章节（view_points）分隔：与收起态一致的断线分隔——章节起点处擦出
+        // 4px 透明间隙（切断其下所有层），放在空降块之后、播放头之前（头部不被擦）。
+        // 高度用 drawnBarTop/Bottom 含焦点加宽，焦点态间隙同步变高不露馅。
+        if (viewPointSegments.isNotEmpty() && viewPointDurationMs > 0L) {
+            for (segment in viewPointSegments) {
+                if (segment.fromMs <= 0L) continue
+                val gapX = barLeft + (barWidth * segment.fromMs.toFloat() / viewPointDurationMs)
+                canvas.drawRect(
+                    gapX - VIEW_POINT_GAP_PX / 2, drawnBarTop.toFloat(),
+                    gapX + VIEW_POINT_GAP_PX / 2, drawnBarBottom.toFloat(),
+                    viewPointGapPaint
+                )
             }
         }
 
@@ -712,6 +744,16 @@ class DefaultTimeBar @JvmOverloads constructor(
 
     fun setSponsorDuration(durationMs: Long) {
         sponsorDurationMs = durationMs
+        invalidate()
+    }
+
+    fun setViewPointSegments(segments: List<NormalizedViewPointSegment>) {
+        viewPointSegments = segments
+        invalidate()
+    }
+
+    fun setViewPointDuration(durationMs: Long) {
+        viewPointDurationMs = durationMs
         invalidate()
     }
 }

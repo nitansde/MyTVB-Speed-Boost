@@ -14,9 +14,10 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.Toast
+
 
 import androidx.annotation.OptIn
+import androidx.core.view.isVisible
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -25,8 +26,11 @@ import com.mytvb.R
 import com.mytvb.core.common.log.AppLog
 
 import com.mytvb.feature.player.sponsor.SponsorSegment
+import com.mytvb.feature.player.viewpoint.NormalizedViewPointSegment
+import com.mytvb.feature.player.viewpoint.ViewPointSegments
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.LazyThreadSafetyMode
+import com.mytvb.core.ui.base.AppToast
 
 @OptIn(UnstableApi::class)
 class MyPlayerControlView @JvmOverloads constructor(
@@ -40,6 +44,8 @@ class MyPlayerControlView @JvmOverloads constructor(
         const val DEFAULT_FAST_FORWARD_MS = 10000L
         const val DEFAULT_REWIND_MS = 10000L
         const val DEFAULT_TIME_BAR_MIN_UPDATE_INTERVAL_MS = 200
+        /** BUFFERING 持续满此时长才弹 loading 转圈（对齐 blbl DEFAULT_BUFFERING_OVERLAY_SHOW_DELAY_MS） */
+        private const val BUFFERING_SHOW_DELAY_MS = 1_000L
         private const val ENABLED_BUTTON_ALPHA = 1f
         private const val DISABLED_BUTTON_ALPHA = 0.3f
         private const val LIVE_UI_LOG_ENABLED = false
@@ -87,12 +93,14 @@ class MyPlayerControlView @JvmOverloads constructor(
     private lateinit var buttonRewind: ImageView
     private lateinit var buttonFastForward: ImageView
     private lateinit var buttonDmSwitch: ImageView
+    private lateinit var buttonScSwitch: ImageView
     private lateinit var buttonMirror: ImageView
     private lateinit var buttonPlaySpeed: ImageView
     private lateinit var buttonSettings: ImageView
     private lateinit var buttonChooseEpisode: ImageView
     private lateinit var buttonMore: ImageView
     private lateinit var buttonUpInfo: ImageView
+    private lateinit var buttonComment: ImageView
     private lateinit var buttonSubtitle: ImageView
     private lateinit var buttonRelated: ImageView
     private lateinit var buttonRepeat: ImageView
@@ -100,10 +108,12 @@ class MyPlayerControlView @JvmOverloads constructor(
     private lateinit var buttonRefresh: ImageView
     private lateinit var buttonLine: ImageView
     private lateinit var buttonClose: ImageView
-    private lateinit var buttonBack: ImageView
+    private lateinit var buttonBack: PlayerControlButton
     private lateinit var textLiveDuration: TextView
     private lateinit var loadingProgressBar: ProgressBar
     private lateinit var titleContainer: View
+    private lateinit var viewChapterEntry: View
+    private lateinit var textChapterName: TextView
     private lateinit var centerControls: ViewGroup
     private lateinit var bottomBar: ViewGroup
 
@@ -111,6 +121,8 @@ class MyPlayerControlView @JvmOverloads constructor(
     private var mirrorEnabled: Boolean = false
     private var ffDuration: Long = DEFAULT_FAST_FORWARD_MS
     private var isScrubbing: Boolean = false
+    private var viewPointSegments: List<NormalizedViewPointSegment> = emptyList()
+    private var lastChapterName: String = ""
     private var timeBarMinUpdateIntervalMs: Int = DEFAULT_TIME_BAR_MIN_UPDATE_INTERVAL_MS
     private var showMultiWindowTimeBar: Boolean = false
     private var seekPreviewListener: SeekPreviewListener? = null
@@ -184,12 +196,14 @@ class MyPlayerControlView @JvmOverloads constructor(
         buttonRewind = findViewById(R.id.button_rewind)
         buttonFastForward = findViewById(R.id.button_fast_forward)
         buttonDmSwitch = findViewById(R.id.button_dm_switch)
+        buttonScSwitch = findViewById(R.id.button_sc_switch)
         buttonMirror = findViewById(R.id.button_mirror)
         buttonPlaySpeed = findViewById(R.id.button_play_speed)
         buttonSettings = findViewById(R.id.exo_settings)
         buttonChooseEpisode = findViewById(R.id.button_choose_episode)
         buttonMore = findViewById(R.id.button_more)
         buttonUpInfo = findViewById(R.id.button_up_info)
+        buttonComment = findViewById(R.id.button_comment)
         buttonSubtitle = findViewById(R.id.button_subtitle)
         buttonRelated = findViewById(R.id.button_related)
         buttonRepeat = findViewById(R.id.button_repeat)
@@ -198,11 +212,15 @@ class MyPlayerControlView @JvmOverloads constructor(
         buttonLine = findViewById(R.id.button_line)
         buttonClose = findViewById(R.id.button_close)
         buttonBack = findViewById(R.id.button_back)
+        // 返回按钮触摸点击给按压变色反馈（同设置页按钮，一次性动作需要确认点到了）
+        buttonBack.touchPressFeedback = true
         textLiveDuration = findViewById(R.id.text_live_duration)
         loadingProgressBar = findViewById(R.id.loading_progress_bar)
         centerControls = findViewById(R.id.exo_center_controls)
         bottomBar = findViewById(R.id.exo_bottom_bar)
         titleContainer = findViewById(R.id.view_title)
+        viewChapterEntry = findViewById(R.id.view_chapter_entry)
+        textChapterName = findViewById(R.id.text_chapter_name)
 
         // Focus routing is kept in a dedicated coordinator so player actions stay separate.
         focusCoordinator = PlayerControlFocusCoordinator(
@@ -217,6 +235,7 @@ class MyPlayerControlView @JvmOverloads constructor(
             buttonChooseEpisode = buttonChooseEpisode,
             buttonMore = buttonMore,
             buttonUpInfo = buttonUpInfo,
+            buttonComment = buttonComment,
             buttonSubtitle = buttonSubtitle,
             buttonRelated = buttonRelated,
             buttonRepeat = buttonRepeat,
@@ -225,6 +244,7 @@ class MyPlayerControlView @JvmOverloads constructor(
             buttonLine = buttonLine,
             buttonClose = buttonClose,
             buttonBack = buttonBack,
+            buttonPlaySpeed = buttonPlaySpeed,
             timeBar = timeBar,
             bottomBar = bottomBar
         )
@@ -238,12 +258,14 @@ class MyPlayerControlView @JvmOverloads constructor(
             buttonRewind,
             buttonFastForward,
             buttonDmSwitch,
+            buttonScSwitch,
             buttonMirror,
             buttonPlaySpeed,
             buttonSettings,
             buttonChooseEpisode,
             buttonMore,
             buttonUpInfo,
+            buttonComment,
             buttonSubtitle,
             buttonRelated,
             buttonRepeat,
@@ -252,6 +274,7 @@ class MyPlayerControlView @JvmOverloads constructor(
             buttonLine,
             buttonClose,
             buttonBack,
+            viewChapterEntry,
             timeBar
         )
         timeBar.setKeyCountIncrement(60)
@@ -295,12 +318,21 @@ class MyPlayerControlView @JvmOverloads constructor(
             onVideoSettingChangeListener?.onDmEnableChange(dmEnabled)
         }
 
+        buttonScSwitch.setOnClickListener {
+            resetHideCallbacks()
+            scEnabled = !scEnabled
+            updateScSwitchIcon()
+            val label = if (scEnabled) context.getString(R.string.on) else context.getString(R.string.off)
+            AppToast.show(context, "${context.getString(R.string.sc_switch)}：$label")
+            onVideoSettingChangeListener?.onSuperChatSwitch(scEnabled)
+        }
+
         buttonMirror.setOnClickListener {
             resetHideCallbacks()
             mirrorEnabled = !mirrorEnabled
             updateMirrorIcon()
             val label = if (mirrorEnabled) context.getString(R.string.on) else context.getString(R.string.off)
-            Toast.makeText(context, "${context.getString(R.string.screen_mirror)}：$label", Toast.LENGTH_SHORT).show()
+            AppToast.show(context, "${context.getString(R.string.screen_mirror)}：$label")
             onVideoSettingChangeListener?.onMirrorChange(mirrorEnabled)
         }
 
@@ -319,6 +351,11 @@ class MyPlayerControlView @JvmOverloads constructor(
             onVideoSettingChangeListener?.onChooseEpisode()
         }
 
+        viewChapterEntry.setOnClickListener {
+            resetHideCallbacks()
+            onVideoSettingChangeListener?.onChapterClick()
+        }
+
         buttonMore.setOnClickListener {
             resetHideCallbacks()
             onVideoSettingChangeListener?.onMore()
@@ -327,6 +364,10 @@ class MyPlayerControlView @JvmOverloads constructor(
         buttonUpInfo.setOnClickListener {
             resetHideCallbacks()
             onVideoSettingChangeListener?.onUpInfo()
+        }
+        buttonComment.setOnClickListener {
+            resetHideCallbacks()
+            onVideoSettingChangeListener?.onComments()
         }
 
         buttonSubtitle.setOnClickListener {
@@ -467,7 +508,24 @@ class MyPlayerControlView @JvmOverloads constructor(
 
     private fun updateLoadingState() {
         val isLoading = player?.playbackState == Player.STATE_BUFFERING
-        loadingProgressBar.visibility = if (isLoading) VISIBLE else GONE
+        if (isLoading) {
+            // blbl 同款观感（DEFAULT_BUFFERING_OVERLAY_SHOW_DELAY_MS）：
+            // BUFFERING 持续满 1s 才弹转圈——seek 后几百 ms 的正常缓冲不打扰画面
+            if (loadingProgressBar.visibility != VISIBLE) {
+                postDelayed(loadingIndicatorCheckRunnable, BUFFERING_SHOW_DELAY_MS)
+            }
+        } else {
+            removeCallbacks(loadingIndicatorCheckRunnable)
+            if (loadingProgressBar.visibility != GONE) {
+                loadingProgressBar.visibility = GONE
+            }
+        }
+    }
+
+    private val loadingIndicatorCheckRunnable = Runnable {
+        if (player?.playbackState == Player.STATE_BUFFERING) {
+            loadingProgressBar.visibility = VISIBLE
+        }
     }
 
     private fun calculateProgressUpdateDelay(): Long {
@@ -494,6 +552,7 @@ class MyPlayerControlView @JvmOverloads constructor(
         timelineCoordinator.renderPosition(positionMs) { sanitizedPositionMs ->
             exoPosition.text = NumberUtils.formatTimeMs(sanitizedPositionMs)
             timeBar.setPosition(sanitizedPositionMs)
+            updateChapterName(sanitizedPositionMs)
         }
     }
 
@@ -548,6 +607,23 @@ class MyPlayerControlView @JvmOverloads constructor(
         setButtonVisibility(buttonDmSwitch, show)
     }
 
+    // ---- 直播 SC（醒目留言）开关 ----
+
+    private var scEnabled: Boolean = true
+
+    fun scSwitchButtonChange(enabled: Boolean) {
+        scEnabled = enabled
+        updateScSwitchIcon()
+    }
+
+    private fun updateScSwitchIcon() {
+        buttonScSwitch.setImageResource(if (scEnabled) R.drawable.ic_sc_enable else R.drawable.ic_sc_disable)
+    }
+
+    fun showHideScSwitchButton(show: Boolean) {
+        setButtonVisibility(buttonScSwitch, show)
+    }
+
     private fun updateMirrorIcon() {
         buttonMirror.setImageResource(if (mirrorEnabled) R.drawable.ic_mirror_on else R.drawable.ic_mirror_off)
     }
@@ -589,6 +665,10 @@ class MyPlayerControlView @JvmOverloads constructor(
 
     fun showHideRelatedButton(show: Boolean) {
         setButtonVisibility(buttonRelated, show)
+    }
+
+    fun showHideCommentButton(show: Boolean) {
+        setButtonVisibility(buttonComment, show)
     }
 
     fun isRelatedButtonVisible(): Boolean {
@@ -756,8 +836,10 @@ class MyPlayerControlView @JvmOverloads constructor(
         }
         val duration = p.duration
         val target = p.currentPosition + ffDuration
-        val targetPositionMs = if (duration != C.TIME_UNSET) {
-            target.coerceAtMost(duration)
+        val targetPositionMs = if (duration != C.TIME_UNSET && duration > 0L) {
+            // 上限距片尾留安全余量（同连按右键/长按 tick 各路径）：seekTo 恰好落在
+            // duration 上会被 media3 立即判定播完，触发自动连播，进度条从 0 开始
+            target.coerceAtMost(com.mytvb.feature.player.SeekSession.seekUpperBoundMs(duration))
         } else {
             target
         }
@@ -837,12 +919,24 @@ class MyPlayerControlView @JvmOverloads constructor(
         focusCoordinator.requestEpisodeButtonFocus()
     }
 
+    fun isChapterEntryVisible(): Boolean = viewChapterEntry.isVisible
+
+    fun requestChapterEntryFocus() {
+        if (viewChapterEntry.isVisible) {
+            viewChapterEntry.requestFocus()
+        }
+    }
+
     fun requestMoreButtonFocus() {
         focusCoordinator.requestMoreButtonFocus()
     }
 
     fun requestOwnerButtonFocus() {
         focusCoordinator.requestOwnerButtonFocus()
+    }
+
+    fun requestCommentButtonFocus() {
+        focusCoordinator.requestCommentButtonFocus()
     }
 
     fun requestSubtitleButtonFocus() {
@@ -853,12 +947,26 @@ class MyPlayerControlView @JvmOverloads constructor(
         focusCoordinator.rememberCurrentFocusTarget()
     }
 
+    fun rememberPlaySpeedTarget() {
+        focusCoordinator.rememberPlaySpeedTarget()
+    }
+
     fun restoreRememberedFocus() {
         focusCoordinator.restoreRememberedFocus()
     }
 
     fun requestTimeBarFocus() {
         focusCoordinator.requestTimeBarFocus()
+    }
+
+    /** 进度条 track 在窗口坐标系下的矩形；timeBar 未初始化/未附着时返回 false。 */
+    fun getTimeBarTrackBounds(out: Rect): Boolean {
+        if (!::timeBar.isInitialized) return false
+        if (!timeBar.isAttachedToWindow || timeBar.width <= 0) return false
+        val loc = IntArray(2)
+        timeBar.getLocationInWindow(loc)
+        out.set(loc[0], loc[1], loc[0] + timeBar.width, loc[1] + timeBar.height)
+        return true
     }
 
     fun beginSeekPreview(positionMs: Long) {
@@ -882,6 +990,23 @@ class MyPlayerControlView @JvmOverloads constructor(
 
     fun cancelSeekPreview() {
         cancelExternalSeekPreview(resetHideCallbacks = true)
+    }
+
+    /**
+     * 瞬时进度条模式的松手收尾：结束预览但**不**恢复标题/按钮排
+     * （cancelSeekPreview 的 showInfoAfterEndFF 会把信息层闪出来），
+     * 进度条+时间停留后动画淡出；淡出不可用时立即收起。
+     */
+    fun finishSeekPreviewProgressOnly() {
+        removeCallbacks(externalSeekPreviewFinishRunnable)
+        // externalSeekPreviewActive 为 false 不代表无需收尾：长按期间换线（duration 归 0）
+        // 会让所有 tick 早退、一次 beginSeekPreview 都没发生，但 progress-only 已经进入
+        // ——此时同样要收尾，否则进度条永久停留（v2.1.13 进度条卡住第二路径）
+        if (!externalSeekPreviewActive && !controlViewLayoutManager.isProgressOnlyVisible()) return
+        externalSeekPreviewActive = false
+        if (!controlViewLayoutManager.scheduleProgressOnlyFadeOutIfApplicable()) {
+            exitSeekProgressOnly()
+        }
     }
 
     fun isTouchWithinInteractiveArea(x: Float, y: Float): Boolean {
@@ -922,12 +1047,14 @@ class MyPlayerControlView @JvmOverloads constructor(
             buttonRewind,
             buttonFastForward,
             buttonDmSwitch,
+            buttonScSwitch,
             buttonMirror,
             buttonPlaySpeed,
             buttonSettings,
             buttonChooseEpisode,
             buttonMore,
             buttonUpInfo,
+            buttonComment,
             buttonSubtitle,
             buttonRelated,
             buttonRepeat,
@@ -987,6 +1114,10 @@ class MyPlayerControlView @JvmOverloads constructor(
 
     fun resetHideCallbacks() {
         controlViewLayoutManager.resetHideCallbacks()
+    }
+
+    fun setHideCallbacksSuspended(suspended: Boolean) {
+        controlViewLayoutManager.setHideCallbacksSuspended(suspended)
     }
 
     fun setAnimationEnabled(enabled: Boolean) {
@@ -1050,6 +1181,7 @@ class MyPlayerControlView @JvmOverloads constructor(
         controlViewLayoutManager.onDetachedFromWindow()
         attachedToWindow = false
         handler.removeCallbacks(progressRunnable)
+        removeCallbacks(loadingIndicatorCheckRunnable)
         focusCoordinator.clearPendingFocusStabilization(handler)
         removeHideCallbacks()
     }
@@ -1079,6 +1211,29 @@ class MyPlayerControlView @JvmOverloads constructor(
 
     fun setSponsorDuration(durationMs: Long) {
         timeBar.setSponsorDuration(durationMs)
+    }
+
+    /** 章节（view_points）分段：驱动进度条高亮、章节条显隐与当前章节名。 */
+    fun setViewPointSegments(segments: List<NormalizedViewPointSegment>) {
+        viewPointSegments = segments
+        timeBar.setViewPointSegments(segments)
+        viewChapterEntry.isVisible = segments.isNotEmpty()
+        updateChapterName(player?.currentPosition ?: 0L)
+    }
+
+    fun setViewPointDuration(durationMs: Long) {
+        timeBar.setViewPointDuration(durationMs)
+    }
+
+    fun getViewPointSegments(): List<NormalizedViewPointSegment> = viewPointSegments
+
+    private fun updateChapterName(positionMs: Long) {
+        val segment = ViewPointSegments.findSegmentAt(viewPointSegments, positionMs)
+        val name = segment?.content.orEmpty()
+        if (lastChapterName != name) {
+            lastChapterName = name
+            textChapterName.text = name
+        }
     }
 
 }
