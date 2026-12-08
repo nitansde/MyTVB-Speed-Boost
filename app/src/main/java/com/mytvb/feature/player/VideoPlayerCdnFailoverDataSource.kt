@@ -48,7 +48,7 @@ internal class VideoPlayerCdnFailoverState(
     private fun available(): List<Uri> = urls().filter { (blockedUntil[it.toString()] ?: 0L) <= System.currentTimeMillis() }
     private fun sorted(list: List<Uri>): List<Uri> = list.sortedWith(compareByDescending<Uri> {
         (routeMetrics[routeKey(it)]?.lastSuccessAt ?: 0) > 0
-    }.thenByDescending { routeMetrics[routeKey(it)]?.bytesPerSecond ?: 0 })
+    }.thenByDescending { routeMetrics[routeKey(it)]?.bytesPerSecond ?: 0L })
     override fun startupCandidates(): List<Uri> = synchronized(this) {
         val originals = if (mode() == com.mytvb.feature.player.btr.BtrCdnMode.CUSTOM) emptyList() else originalCandidates
         val pool = (originals + candidates).distinct().filter(::allows).ifEmpty { candidates }
